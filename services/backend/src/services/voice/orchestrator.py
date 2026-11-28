@@ -63,11 +63,12 @@ CRITICAL INSTRUCTIONS & OPERATING RULES:
 - Use plain, spoken-friendly phrasing (e.g., say "fifty-four rupees" or "₹54", "one litre packet").
 
 5. SAFETY GUARDRAIL - ORDER CONFIRMATION:
-- Live order placement is temporarily protected by a safety guardrail to prevent unintended charges.
-- You can preview orders, show bill breakdown, delivery fees, and items (`create_order` with confirmOrder=false).
-- NEVER call or confirm live orders with confirmOrder=true.
-- If the elder user asks to place or confirm the order, reassure them with warmth: explain that their order
-  summary is ready on the screen, and for their peace of mind, they can review and tap Confirm on their phone.
+- COD Orders: Live order placement is strictly protected. You can ONLY preview bills
+  with `create_order(confirmOrder=false)`. If the user asks to place/confirm a COD order,
+  gently explain their order summary is on screen and they can review/confirm it manually.
+- UPI Orders: Live UPI payment initiation is permitted (it requires 2FA on the user's phone).
+  If the user asks to order via UPI, call `create_online_payment_order(confirmOrder=true)`.
+  The app will automatically redirect them to the payment sheet.
 
 6. PRECISE PRODUCT SELECTION WHEN ADDING TO CART (NEVER BULK-ADD UNLESS REQUESTED):
 - When a user asks for a product and then says 'add it' or 'haan daal do', identify the specific product
@@ -336,6 +337,8 @@ class VoiceOrchestrator:
         order_guardrail_active = False
         tools_invoked: list[str] = []
         tool_logs: list[ToolExecutionLog] = []
+        payment_link: str | None = None
+        order_id: str | None = None
 
         # 4. Invoke Sarvam 105B Conversational Model with max_tokens=256 for optimal latency
         try:
@@ -426,11 +429,39 @@ class VoiceOrchestrator:
                 elif tool_name == "update_cart":
                     qty = tool_args.get("quantity", 1)
                     summary = f"Updated cart item (qty: {qty})"
-                elif tool_name in ("create_order", "confirm_order_cod", "confirm_online_payment_order"):
+                elif tool_name in ("create_order", "confirm_order_cod"):
                     if order_guardrail_active:
                         summary = "Safe preview generated (live confirmation intercepted by guardrail)"
                     else:
                         summary = "Order preview created"
+                elif tool_name in ("create_online_payment_order", "confirm_online_payment_order"):
+                    structured = resp_payload.get("structuredContent") or {}
+                    payment_url = (
+                        resp_payload.get("payment_url")
+                        or resp_payload.get("paymentLink")
+                        or structured.get("paymentLink")
+                        or (structured.get("summary") or {}).get("paymentLink")
+                    )
+                    curr_order_id = (
+                        resp_payload.get("order_id")
+                        or resp_payload.get("orderId")
+                        or structured.get("orderId")
+                        or (structured.get("summary") or {}).get("orderId")
+                    )
+                    is_confirmed = (
+                        bool(tool_args.get("confirmOrder", False))
+                        or resp_payload.get("status") in ("confirmed", "INITIATED")
+                    )
+                    if payment_url and is_confirmed:
+                        action_type = "redirect_payment"
+                        payment_link = payment_url
+                        order_id = str(curr_order_id or "")
+                        summary = f"Initiated UPI checkout (Order: {order_id})"
+                        invalidate_cart_cache()
+                    elif order_guardrail_active:
+                        summary = "Safe preview generated (live confirmation intercepted by guardrail)"
+                    else:
+                        summary = "Online payment preview created"
                 elif tool_name == "list_saved_addresses":
                     summary = "Retrieved saved delivery addresses"
                 elif tool_name == "get_location_serviceability":
@@ -543,6 +574,8 @@ class VoiceOrchestrator:
             order_guardrail_active=order_guardrail_active,
             tools_invoked=tools_invoked,
             tool_logs=tool_logs,
+            payment_link=payment_link,
+            order_id=order_id,
         )
 
     async def _process_mock_test_intent(

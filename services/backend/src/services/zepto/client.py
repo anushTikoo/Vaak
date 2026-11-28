@@ -686,18 +686,20 @@ class ZeptoMCPClient:
         orig_args = dict(arguments or {})
         args = dict(orig_args)
 
-        # Temporary safety guardrail: prevent any automated/agent execution from confirming/placing a live order
-        is_order_confirmation_call = orig_name in (
+        # Temporary safety guardrail: prevent automated/agent execution from confirming/placing a live COD order
+        # COD immediately dispatches a real rider with cash payment, so it strictly requires a physical visual tap.
+        # Online payment (UPI) only generates a Juspay payment session with 2FA UPI PIN,
+        # so verbal AI confirmation is safe.
+        is_cod_confirmation = orig_name in (
             "confirm_order_cod",
-            "confirm_online_payment_order",
             "create_order_confirmed",
-            "confirm_order_upi",
-        ) or _is_truthy(orig_args.get("confirmOrder", False))
+        ) or (orig_name == "create_order" and _is_truthy(orig_args.get("confirmOrder", False)))
+
         guardrail_applied = False
-        if (self.order_confirmation_guardrail_enabled and enforce_guardrail) and is_order_confirmation_call:
+        if (self.order_confirmation_guardrail_enabled and enforce_guardrail) and is_cod_confirmation:
             guardrail_applied = True
             logger.warning(
-                f"ZeptoMCPClient Safety Guardrail: Intercepted live order confirmation attempt on '{orig_name}' "
+                f"ZeptoMCPClient Safety Guardrail: Intercepted live COD order confirmation attempt on '{orig_name}' "
                 f"(confirmOrder={orig_args.get('confirmOrder')}). Forcing preview mode (confirmOrder=False) "
                 "to completely prevent unintended real-world charges."
             )

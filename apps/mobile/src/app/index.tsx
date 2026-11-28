@@ -9,7 +9,6 @@ import {
   Animated,
   Alert,
   Platform,
-  Linking,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
@@ -17,6 +16,7 @@ import { createAudioPlayer, setAudioModeAsync, AudioPlayer } from 'expo-audio';
 import * as Speech from 'expo-speech';
 import { useVoiceRecorder } from '@/hooks/useVoiceRecorder';
 import { VaakApi, ProductCardData, CartData, ToolExecutionLog } from '@/services/api';
+import { openBrowserAsync, WebBrowserPresentationStyle } from 'expo-web-browser';
 
 interface ConversationTurnLog {
   id: string;
@@ -468,6 +468,11 @@ export default function VoiceHomeScreen() {
 
           if (chatRes.order_guardrail_active || chatRes.action_type === 'order_confirmation_requested') {
             setShowOrderSummary(true);
+          } else if (chatRes.action_type === 'redirect_payment' && chatRes.payment_link) {
+            await openBrowserAsync(chatRes.payment_link, {
+              presentationStyle: WebBrowserPresentationStyle.PAGE_SHEET,
+              dismissButtonStyle: 'close',
+            });
           }
           speakAssistant(
             chatRes.spoken_text || chatRes.reply_text,
@@ -725,7 +730,10 @@ export default function VoiceHomeScreen() {
               text: 'Open UPI Payment ↗',
               onPress: async () => {
                 try {
-                  await Linking.openURL(result.payment_link!);
+                  await openBrowserAsync(result.payment_link!, {
+                    presentationStyle: WebBrowserPresentationStyle.PAGE_SHEET,
+                    dismissButtonStyle: 'close',
+                  });
                 } catch (linkErr) {
                   console.warn('Could not open payment link:', linkErr);
                 }
@@ -737,7 +745,10 @@ export default function VoiceHomeScreen() {
 
         // Attempt direct open on device
         try {
-          await Linking.openURL(result.payment_link);
+          await openBrowserAsync(result.payment_link, {
+            presentationStyle: WebBrowserPresentationStyle.PAGE_SHEET,
+            dismissButtonStyle: 'close',
+          });
         } catch {
           // Alert above provides fallback
         }

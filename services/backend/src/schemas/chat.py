@@ -33,9 +33,12 @@ class ChatMessageResponse(BaseModel):
     reply_text: str
     spoken_text: str | None = None
     suggested_products: list[ProductCard] = Field(default_factory=list)
-    action_type: str = "none"  # "none", "cart_updated", "clarification_needed", "order_confirmation_requested"
+    action_type: str = "none"  # "none", "cart_updated", "clarification_needed", 
+                                # "order_confirmation_requested", "redirect_payment"
     detected_language: str = "en-IN"
     audio_base64: str | None = None
     order_guardrail_active: bool = False
     tools_invoked: list[str] = Field(default_factory=list)
     tool_logs: list[ToolExecutionLog] = Field(default_factory=list)
+    payment_link: str | None = None
+    order_id: str | None = None

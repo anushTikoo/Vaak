@@ -9,6 +9,7 @@ import {
   Alert,
   Linking,
 } from 'react-native';
+import { openBrowserAsync, WebBrowserPresentationStyle } from 'expo-web-browser';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { VaakApi, CartData } from '@/services/api';
 
@@ -86,7 +87,10 @@ export default function CartScreen() {
               text: 'Open UPI Payment ↗',
               onPress: async () => {
                 try {
-                  await Linking.openURL(result.payment_link!);
+                  await openBrowserAsync(result.payment_link!, {
+                    presentationStyle: WebBrowserPresentationStyle.PAGE_SHEET,
+                    dismissButtonStyle: 'close',
+                  });
                 } catch (linkErr) {
                   console.warn('Could not open payment link:', linkErr);
                 }
@@ -98,7 +102,10 @@ export default function CartScreen() {
 
         // Also trigger direct redirect on device
         try {
-          await Linking.openURL(result.payment_link);
+          await openBrowserAsync(result.payment_link, {
+            presentationStyle: WebBrowserPresentationStyle.PAGE_SHEET,
+            dismissButtonStyle: 'close',
+          });
         } catch {
           // Alert above provides fallback action button
         }

@@ -66,6 +66,8 @@ export interface ChatResponse {
   order_guardrail_active?: boolean;
   tools_invoked?: string[];
   tool_logs?: ToolExecutionLog[];
+  payment_link?: string | null;
+  order_id?: string | null;
 }
 
 export interface CartItemData {
