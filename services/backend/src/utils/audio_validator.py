@@ -43,7 +43,7 @@ def detect_audio_container(audio_bytes: bytes) -> tuple[str, str]:
     if audio_bytes.startswith(b"\x1a\x45\xdf\xa3"):
         return (".webm", "audio/webm")
     if b"ftyp" in audio_bytes[:64]:
-        return (".m4a", "audio/m4a")
+        return (".m4a", "audio/mp4")
     if audio_bytes.startswith(b"RIFF") and b"WAVE" in audio_bytes[:16]:
         return (".wav", "audio/wav")
     if audio_bytes.startswith(b"ID3") or (
@@ -54,7 +54,73 @@ def detect_audio_container(audio_bytes: bytes) -> tuple[str, str]:
         return (".ogg", "audio/ogg")
     if audio_bytes.startswith(b"fLaC"):
         return (".flac", "audio/flac")
-    return (".m4a", "audio/m4a")
+    return (".m4a", "audio/mp4")
+
+
+def transcode_to_16k_mono_wav(audio_bytes: bytes) -> tuple[bytes, str, str]:
+    """Transcode any audio payload (M4A from iOS, WebM from Android/web, etc.)
+    into a canonical 16kHz 16-bit mono PCM WAV file for Sarvam Saaras STT.
+
+    Returns:
+        (transcoded_bytes, file_extension, mime_type)
+    """
+    if not audio_bytes or len(audio_bytes) == 0:
+        return audio_bytes, ".wav", "audio/wav"
+
+    # If payload is an unparsed mock test stub (e.g. b"audio-1", b"test audio bytes"), pass through as wav
+    if not is_audio_container(audio_bytes):
+        return audio_bytes, ".wav", "audio/wav"
+
+    # Fast path: If it's already a 16kHz 1-channel 16-bit WAV, avoid re-transcoding
+    if audio_bytes.startswith(b"RIFF") and b"WAVE" in audio_bytes[:16]:
+        try:
+            with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
+                if wf.getnchannels() == 1 and wf.getframerate() == 16000 and wf.getsampwidth() == 2:
+                    return audio_bytes, ".wav", "audio/wav"
+        except Exception:
+            pass
+
+    # Use ffmpeg to convert to 16kHz mono 16-bit PCM WAV with proper headers written to disk
+    tmp_out = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f_out:
+            tmp_out = f_out.name
+
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v", "error",
+                "-i", "pipe:0",
+                "-ar", "16000",
+                "-ac", "1",
+                "-c:a", "pcm_s16le",
+                tmp_out,
+            ],
+            input=audio_bytes,
+            capture_output=True,
+            timeout=5.0,
+            check=True,
+        )
+        if os.path.exists(tmp_out) and os.path.getsize(tmp_out) >= 44:
+            with open(tmp_out, "rb") as f_read:
+                transcoded = f_read.read()
+            logger.info(
+                f"Transcoded {len(audio_bytes)} bytes audio payload into {len(transcoded)} bytes "
+                "16kHz mono WAV for Sarvam STT"
+            )
+            return transcoded, ".wav", "audio/wav"
+    except Exception as e:
+        logger.warning(
+            f"FFmpeg transcoding to 16kHz mono WAV failed ({e}); falling back to original payload"
+        )
+    finally:
+        if tmp_out and os.path.exists(tmp_out):
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_out)
+
+    detected_ext, detected_mime = detect_audio_container(audio_bytes)
+    return audio_bytes, detected_ext, detected_mime
 
 
 def inspect_audio(audio_bytes: bytes, filename: str = "recording.m4a") -> AudioInspection:

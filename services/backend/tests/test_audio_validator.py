@@ -1,8 +1,15 @@
 import io
+import os
 import subprocess
+import tempfile
 import wave
 
-from src.utils.audio_validator import inspect_audio, is_audio_container
+from src.utils.audio_validator import (
+    detect_audio_container,
+    inspect_audio,
+    is_audio_container,
+    transcode_to_16k_mono_wav,
+)
 
 
 def test_is_audio_container_detection():
@@ -167,3 +174,66 @@ def test_inspect_audio_zero_duration_webm():
     assert result.is_valid is False
     assert result.duration <= 0.05
     assert result.reason in ("zero_duration", "unable_to_verify_duration")
+
+
+def test_detect_audio_container_m4a_mime():
+    ext, mime = detect_audio_container(b"\x00\x00\x00\x1cftypM4A ")
+    assert ext == ".m4a"
+    assert mime == "audio/mp4"
+
+
+def test_transcode_to_16k_mono_wav_mock_stub():
+    # Unparsed mock stubs in tests should pass through
+    data, ext, mime = transcode_to_16k_mono_wav(b"test audio bytes")
+    assert data == b"test audio bytes"
+    assert ext == ".wav"
+    assert mime == "audio/wav"
+
+
+def test_transcode_to_16k_mono_wav_from_m4a():
+    # Create a 44.1kHz stereo M4A audio payload
+    with tempfile.NamedTemporaryFile(suffix=".m4a", delete=False) as tmp:
+        tmp_path = tmp.name
+
+    try:
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1.0",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-c:a",
+                "aac",
+                tmp_path,
+            ],
+            capture_output=True,
+        )
+        assert proc.returncode == 0
+        with open(tmp_path, "rb") as f:
+            m4a_data = f.read()
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+    # Transcode via our utility
+    wav_bytes, ext, mime = transcode_to_16k_mono_wav(m4a_data)
+
+    assert ext == ".wav"
+    assert mime == "audio/wav"
+    assert len(wav_bytes) > 44
+    assert wav_bytes[:4] == b"RIFF"
+    assert wav_bytes[8:12] == b"WAVE"
+
+    # Verify audio properties of transcoded WAV: 1 channel, 16000Hz, 16-bit
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getframerate() == 16000
+        assert wf.getsampwidth() == 2
+        # ~1 second of audio at 16kHz is ~16,000 frames
+        assert 15000 <= wf.getnframes() <= 17000

@@ -29,10 +29,11 @@ export function useVoiceRecorder(): UseVoiceRecorderResult {
   const recordingStartTimeRef = useRef<number | null>(null);
   const isRecordingRef = useRef(false);
 
-  // Initialize expo-audio recorder with high quality preset and active metering
+  // Initialize expo-audio recorder with speech-optimized options and active metering
   const recordingOptions = useMemo(
     () => ({
       ...RecordingPresets.HIGH_QUALITY,
+      numberOfChannels: 1, // Mono is optimal for voice speech recognition
       isMeteringEnabled: true,
     }),
     []

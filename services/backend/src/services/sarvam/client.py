@@ -101,12 +101,14 @@ class SarvamClient:
         # Real production integration via Sarvam AI REST / WebSocket API
         import httpx
 
-        from src.utils.audio_validator import detect_audio_container
+        from src.utils.audio_validator import transcode_to_16k_mono_wav
 
-        ext, mime_type = detect_audio_container(audio_bytes)
+        # Transcode any incoming format (M4A from iOS, WebM, etc.) into canonical 16kHz mono WAV
+        # to eliminate container atom ordering issues (moov at EOF) and codec incompatibilities with Sarvam STT
+        transcoded_bytes, ext, mime_type = transcode_to_16k_mono_wav(audio_bytes)
 
         async with httpx.AsyncClient(timeout=30.0) as http_client:
-            files = {"file": (f"recording{ext}", audio_bytes, mime_type)}
+            files = {"file": (f"recording{ext}", transcoded_bytes, mime_type)}
             headers = {"api-subscription-key": self.api_key}
             lang_param = "unknown" if language == "auto" else self.normalize_language_code(language)
             data = {
