@@ -225,6 +225,8 @@ class SarvamClient:
                 "target_language_code": lang_code,
                 "speaker": speaker,
                 "model": "bulbul:v4-flash",
+                "pace": 0.92,
+                "enable_preprocessing": True,
             }
             resp = await http_client.post("https://api.sarvam.ai/text-to-speech", headers=headers, json=payload)
             resp.raise_for_status()

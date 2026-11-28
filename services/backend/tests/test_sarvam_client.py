@@ -144,6 +144,8 @@ async def test_configured_tts_uses_bulbul_v4_flash_and_decodes_audio(monkeypatch
     assert payload["inputs"] == ["नमस्ते"]
     assert payload["target_language_code"] == "hi-IN"
     assert payload["model"] == "bulbul:v4-flash"
+    assert payload["pace"] == 0.92
+    assert payload["enable_preprocessing"] is True
     assert result == audio_bytes
 
 
