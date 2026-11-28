@@ -21,7 +21,10 @@ function getApiBaseUrl(): string {
     (Constants as any).manifest2?.extra?.expoClient?.hostUri;
   const host = hostUri?.split(':')[0];
   if (host && host !== 'localhost' && host !== '127.0.0.1') {
-    return `http://${host}:8000`;
+    // If host is a numeric LAN IPv4 (e.g., 192.168.x.x)
+    if (/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) {
+      return `http://${host}:8000`;
+    }
   }
 
   // 4. Android Emulator loopback fallback
