@@ -7,10 +7,12 @@ from uuid import UUID, uuid4
 
 from src.api.routes.cart import invalidate_cart_cache
 from src.core.config import settings
+from src.core.errors import VaakException
+from src.core.visitors import visitor_id, visitor_shop
 from src.core.logging import logger
 from src.schemas.chat import ChatMessageResponse, ProductCard, ToolExecutionLog
 from src.services.sarvam.client import sarvam_client
-from src.services.zepto.client import zepto_client
+from src.services.zepto.client import current_zepto
 
 VAAK_105B_SYSTEM_PROMPT = """You are Vaak (वाक्), a loving, patient, and respectful AI grocery shopping
 assistant designed especially for Indian families and older adults (elders/senior citizens).
@@ -182,13 +184,20 @@ class VoiceOrchestrator:
         # In-memory structured session dialogue state mapping session_id (str) -> SessionDialogueState
         self._sessions: dict[str, SessionDialogueState] = {}
 
+    def _session_key(self, session_id: UUID | str) -> str:
+        visitor = visitor_id.get()
+        if not visitor:
+            return str(session_id)
+        shop, _, _ = visitor_shop() if sarvam_client.is_configured else ("demo", None, None)
+        return f"{visitor}:{shop}:{session_id}"
+
     def get_session_state(self, session_id: UUID | str) -> SessionDialogueState:
         """Retrieve structured SessionDialogueState for a given session."""
-        return self._sessions.setdefault(str(session_id), SessionDialogueState())
+        return self._sessions.setdefault(self._session_key(session_id), SessionDialogueState())
 
     def get_session_history(self, session_id: UUID | str) -> list[dict[str, str]]:
         """Retrieve recent in-memory conversation history turns for a given session."""
-        sid_str = str(session_id)
+        sid_str = self._session_key(session_id)
         if sid_str in self._sessions:
             return list(self._sessions[sid_str].turns)
         return []
@@ -202,7 +211,7 @@ class VoiceOrchestrator:
         product_names: list[str] | None = None,
     ) -> None:
         """Record a conversation turn and update rolling dialogue state."""
-        sid_str = str(session_id)
+        sid_str = self._session_key(session_id)
         state = self._sessions.setdefault(sid_str, SessionDialogueState())
 
         # If there is already a prior turn recorded, roll it into the 1-sentence rolling summary
@@ -255,7 +264,7 @@ class VoiceOrchestrator:
 
     def clear_session(self, session_id: UUID | str) -> None:
         """Clear conversation history and dialogue state for a given session."""
-        self._sessions.pop(str(session_id), None)
+        self._sessions.pop(self._session_key(session_id), None)
 
     async def process_user_intent(
         self,
@@ -271,9 +280,9 @@ class VoiceOrchestrator:
             f"session_id='{sid_str}', language='{language}', generate_audio={generate_audio}"
         )
 
-        # 1. Check if unit tests have monkeypatched zepto_client.search_products with AsyncMock
+        # 1. Check if unit tests have monkeypatched current_zepto().search_products with AsyncMock
         # (Preserves backwards compatibility with test_chat.py contract without weakening tests)
-        if isinstance(getattr(zepto_client, "search_products", None), AsyncMock):
+        if isinstance(getattr(current_zepto(), "search_products", None), AsyncMock):
             return await self._process_mock_test_intent(
                 user_message, session_uuid, language, generate_audio=generate_audio
             )
@@ -315,7 +324,7 @@ class VoiceOrchestrator:
         state.session_language = target_lang
 
         # 3. Equip 105B Reasoning Agent with Zepto MCP capabilities and dialogue state
-        tools = zepto_client.get_chat_tools()
+        tools = current_zepto().get_chat_tools()
 
         # Build context from dialogue state: 1-sentence rolling summary + recent product IDs & names
         system_content = VAAK_105B_SYSTEM_PROMPT
@@ -361,6 +370,8 @@ class VoiceOrchestrator:
                 model=settings.SARVAM_LLM_MODEL,
             )
         except Exception as e:
+            if isinstance(e, VaakException):
+                raise
             logger.warning(f"Sarvam 105B chat completion failed: {e}. Falling back to direct catalog search.")
             return await self._fallback_catalog_search(
                 user_message, session_uuid, target_lang, generate_audio=generate_audio
@@ -392,7 +403,7 @@ class VoiceOrchestrator:
                 logger.info(f"Executing Zepto MCP tool via 105B Agent: '{tool_name}' with args: {tool_args}")
 
                 # Execute tool (zepto_client enforces the order confirmation guardrail internally)
-                tool_result = await zepto_client.call_tool(tool_name, tool_args, enforce_guardrail=True)
+                tool_result = await current_zepto().call_tool(tool_name, tool_args, enforce_guardrail=True)
                 resp_payload = tool_result.get("response", tool_result)
 
                 status = "success"
@@ -612,7 +623,7 @@ class VoiceOrchestrator:
         )
         detected_lang = "hi-IN" if is_hindi else "en-IN"
 
-        products = await zepto_client.search_products(user_message)
+        products = await current_zepto().search_products(user_message)
         cards = [
             ProductCard(
                 product_id=p["product_id"],
@@ -682,7 +693,7 @@ class VoiceOrchestrator:
         """Direct Zepto catalog search fallback if Sarvam 105B connection is unavailable."""
         session_uuid = session_id or uuid4()
 
-        products = await zepto_client.search_products(user_message)
+        products = await current_zepto().search_products(user_message)
         cards = [
             ProductCard(
                 product_id=p["product_id"],

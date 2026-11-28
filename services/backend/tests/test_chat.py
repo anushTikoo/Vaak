@@ -3,7 +3,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from src.services.zepto.client import zepto_client
+from src.services.zepto.client import ZeptoMCPClient
 
 
 @pytest.mark.asyncio
@@ -21,7 +21,7 @@ async def test_chat_searches_products_and_requires_user_confirmation(client, mon
             }
         ]
     )
-    monkeypatch.setattr(zepto_client, "search_products", search)
+    monkeypatch.setattr(ZeptoMCPClient, "search_products", search)
 
     response = await client.post(
         "/api/v1/chat/message",
@@ -58,7 +58,7 @@ async def test_chat_searches_products_and_requires_user_confirmation(client, mon
 @pytest.mark.asyncio
 async def test_chat_accepts_missing_session_and_empty_search_results(client, monkeypatch):
     search = AsyncMock(return_value=[])
-    monkeypatch.setattr(zepto_client, "search_products", search)
+    monkeypatch.setattr(ZeptoMCPClient, "search_products", search)
 
     response = await client.post("/api/v1/chat/message", json={"message": "Find oat milk"})
 

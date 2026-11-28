@@ -4,6 +4,7 @@ import json
 import httpx
 import pytest
 
+from src.core.errors import VaakException
 from src.services.sarvam.client import SarvamClient, sarvam_client
 
 
@@ -112,7 +113,7 @@ async def test_configured_stt_propagates_provider_http_errors(monkeypatch):
     install_mock_http_client(monkeypatch, handler)
     monkeypatch.setattr(sarvam_client, "api_key", "invalid-key")
 
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(VaakException, match="Sarvam rejected"):
         await sarvam_client.transcribe_audio(b"sample-audio")
 
 

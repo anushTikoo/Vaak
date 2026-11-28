@@ -1,10 +1,11 @@
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from src.core.config import settings
-from src.services.zepto.client import ZEPTO_TOOL_DEFINITIONS, zepto_client
+from src.core.visitors import visitor_id
+from src.services.zepto.client import ZEPTO_TOOL_DEFINITIONS, current_zepto
 
 router = APIRouter(prefix="/api/v1/zepto/mcp", tags=["Zepto MCP"])
 
@@ -24,7 +25,7 @@ async def list_tools():
     return {
         "status": "online",
         "endpoint": settings.ZEPTO_MCP_ENDPOINT,
-        "is_authenticated": zepto_client.is_authenticated,
+        "is_authenticated": current_zepto().is_authenticated,
         "tools_count": len(ZEPTO_TOOL_DEFINITIONS),
         "tools": ZEPTO_TOOL_DEFINITIONS,
     }
@@ -33,13 +34,15 @@ async def list_tools():
 @router.get("/ping")
 async def ping_mcp():
     """Ping the live Zepto MCP server to verify reachability and latency."""
-    return await zepto_client.ping_upstream()
+    if visitor_id.get() and not current_zepto().is_authenticated:
+        raise HTTPException(403, "Live diagnostics require a Zepto connection.")
+    return await current_zepto().ping_upstream()
 
 
 @router.post("/call")
 async def call_tool(body: CallToolRequest):
     """Execute a single Zepto MCP tool test call with detailed JSON-RPC payload tracking."""
-    result = await zepto_client.call_tool(
+    result = await current_zepto().call_tool(
         name=body.tool_name,
         arguments=body.arguments,
         force_upstream=body.force_upstream,
@@ -60,7 +63,7 @@ async def run_all_tool_tests():
     for tool in batch_tools:
         name = tool["name"]
         default_args = tool.get("default_input", {})
-        res = await zepto_client.call_tool(name=name, arguments=default_args, force_upstream=False)
+        res = await current_zepto().call_tool(name=name, arguments=default_args, force_upstream=False)
         total_time_ms += res.get("execution_time_ms", 0)
         is_success = res.get("status") == "success"
         if is_success:
@@ -84,7 +87,7 @@ async def run_all_tool_tests():
         "passed_tools": passed,
         "failed_tools": len(batch_tools) - passed,
         "total_execution_time_ms": round(max(total_time_ms, 0.05), 2),
-        "is_authenticated": zepto_client.is_authenticated,
+        "is_authenticated": current_zepto().is_authenticated,
         "endpoint": settings.ZEPTO_MCP_ENDPOINT,
         "results": results,
     }

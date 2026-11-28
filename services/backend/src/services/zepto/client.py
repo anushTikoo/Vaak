@@ -1,14 +1,18 @@
+import asyncio
 import contextlib
 import json
-import sys
 import time
-from pathlib import Path
+from collections import OrderedDict
+from contextvars import ContextVar
 from typing import Any
 
 import httpx
 
 from src.core.config import settings
 from src.core.logging import logger
+from src.core.visitors import refresh_zepto, sandbox_cart, visitor_id, visitor_shop
+from src.schemas.cart import Cart, CartItem
+from src.services.sarvam.client import sarvam_client
 
 
 def _is_truthy(val: Any) -> bool:
@@ -24,24 +28,7 @@ def _is_truthy(val: Any) -> bool:
     return bool(val)
 
 
-def _find_token_cache() -> Path | None:
-    candidates = [
-        Path(".zepto_token.json"),
-        Path("services/backend/.zepto_token.json"),
-        Path(__file__).resolve().parent.parent.parent.parent / ".zepto_token.json",
-        Path(__file__).resolve().parent.parent.parent.parent / "services" / "backend" / ".zepto_token.json",
-    ]
-    for c in candidates:
-        if c.exists():
-            return c
-    return None
 
-
-def _get_primary_token_file() -> Path:
-    # Save to services/backend/.zepto_token.json if directory exists, else .zepto_token.json
-    if Path("services/backend").exists():
-        return Path("services/backend/.zepto_token.json")
-    return Path(".zepto_token.json")
 
 
 # Universal Commerce Protocol (UCP) / Official Zepto MCP Tool Definitions
@@ -349,18 +336,8 @@ class ZeptoMCPClient:
         # Temporary safety guardrail: prevent any automated/accidental live purchase confirmation
         self.order_confirmation_guardrail_enabled: bool = True
 
-        # Only load persisted token in live server runtime, not during pytest test runs
-        if "pytest" not in sys.modules:
-            token_path = _find_token_cache()
-            if token_path:
-                try:
-                    data = json.loads(token_path.read_text(encoding="utf-8"))
-                    self.access_token = data.get("access_token")
-                    self.refresh_token = data.get("refresh_token")
-                    if self.access_token:
-                        logger.info(f"Restored persisted Zepto MCP session from {token_path}")
-                except Exception as e:
-                    logger.warning(f"Failed to read token cache: {e}")
+        self._refresh_lock = asyncio.Lock()
+        self.cart_cache: dict[str, Any] = {"cart": None, "timestamp": 0.0}
 
     @property
     def is_authenticated(self) -> bool:
@@ -371,29 +348,12 @@ class ZeptoMCPClient:
         self.refresh_token = refresh_token
         self.session_id = None  # Reset session when token changes
         logger.info("Zepto MCP access token successfully updated")
-        if "pytest" not in sys.modules:
-            try:
-                target = _get_primary_token_file()
-                payload = json.dumps({"access_token": access_token, "refresh_token": refresh_token})
-                target.write_text(payload, encoding="utf-8")
-                # Also write to root if running in backend dir
-                alt = Path(".zepto_token.json")
-                if alt != target:
-                    with contextlib.suppress(Exception):
-                        alt.write_text(payload, encoding="utf-8")
-            except Exception as e:
-                logger.warning(f"Failed to persist token cache: {e}")
-
     def clear_tokens(self):
         self.access_token = None
         self.refresh_token = None
         self.session_id = None
         self.selected_address_id = None
         self.selected_store_id = None
-        for p in [Path(".zepto_token.json"), Path("services/backend/.zepto_token.json")]:
-            if p.exists():
-                with contextlib.suppress(Exception):
-                    p.unlink()
         logger.info("Zepto MCP tokens cleared")
 
     def get_tool_definitions(self) -> list[dict[str, Any]]:
@@ -674,6 +634,31 @@ class ZeptoMCPClient:
                 "endpoint": self.endpoint,
             }
 
+    async def _refresh_access(self, http_client: httpx.AsyncClient, rejected_token: str) -> bool:
+        identifier = visitor_id.get()
+        if not identifier or not self.refresh_token:
+            return False
+        async with self._refresh_lock:
+            if self.access_token != rejected_token:
+                return True
+            response = await http_client.post(
+                "https://auth.zepto.co.in/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "client_id": self.client_id,
+                    "refresh_token": self.refresh_token,
+                },
+            )
+            if not response.is_success:
+                return False
+            tokens = response.json()
+            access = tokens.get("access_token")
+            refresh = tokens.get("refresh_token") or self.refresh_token
+            if not access or not refresh_zepto(identifier, rejected_token, access, refresh):
+                return False
+            self.set_tokens(access, refresh)
+            return True
+
     async def call_tool(
         self,
         name: str,
@@ -729,7 +714,7 @@ class ZeptoMCPClient:
             return res
 
         # Execute upstream request if authenticated or forced by tester
-        if self.is_authenticated or force_upstream:
+        if self.is_authenticated or (force_upstream and not visitor_id.get()):
             target_name, target_args = self._resolve_tool_mapping(name, args)
             upstream_payload = {
                 "jsonrpc": "2.0",
@@ -746,8 +731,9 @@ class ZeptoMCPClient:
                     "Content-Type": "application/json",
                     "Accept": "application/json, text/event-stream",
                 }
-                if self.access_token:
-                    headers["Authorization"] = f"Bearer {self.access_token}"
+                requested_token = self.access_token
+                if requested_token:
+                    headers["Authorization"] = f"Bearer {requested_token}"
 
                 async with httpx.AsyncClient(timeout=15.0) as http_client:
                     # 1. Establish stateful MCP session if authenticated
@@ -760,6 +746,12 @@ class ZeptoMCPClient:
 
                     # 2. Execute tool call
                     resp = await http_client.post(self.endpoint, headers=headers, json=upstream_payload)
+                    if resp.status_code == 401 and requested_token and await self._refresh_access(
+                        http_client, requested_token,
+                    ):
+                        headers["Authorization"] = f"Bearer {self.access_token}"
+                        headers["Mcp-Session-Id"] = await self._ensure_session(http_client)
+                        resp = await http_client.post(self.endpoint, headers=headers, json=upstream_payload)
                     elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
                     parsed_body = self._parse_mcp_response(resp)
 
@@ -823,7 +815,7 @@ class ZeptoMCPClient:
                             )
             except Exception as e:
                 logger.warning(f"Live Zepto MCP call failed: {e}")
-                if force_upstream:
+                if force_upstream or self.is_authenticated:
                     elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
                     return _tag_result(
                         {
@@ -842,7 +834,7 @@ class ZeptoMCPClient:
 
         # Sandbox / Development Mock Response (accurately mimics Zepto dark store schema)
         elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
-        mock_result = self._generate_sandbox_response(name, args)
+        mock_result = self._sandbox_response(name, args)
         return _tag_result(
             {
                 "tool_name": name,
@@ -861,6 +853,44 @@ class ZeptoMCPClient:
                 ),
             }
         )
+
+    def _sandbox_response(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if not visitor_id.get():
+            return self._generate_sandbox_response(name, args)
+        if name in ("get_cart", "view_cart"):
+            cart = sandbox_cart()
+            return {**cart.model_dump(mode="json"), "total_payable": cart.subtotal}
+        if name == "clear_cart":
+            return sandbox_cart(lambda cart: cart.items.clear()).model_dump(mode="json")
+        if name in ("update_cart", "add_to_cart", "remove_from_cart"):
+            pid = str(args.get("productVariantId") or args.get("product_id") or args.get("item_id") or "")
+            quantity = 0 if name == "remove_from_cart" else int(args.get("quantity", 1))
+            catalog = self._generate_sandbox_response("search_products", {"query": "", "limit": 100})["items"]
+            product = next((item for item in catalog if item["product_id"] == pid), None)
+            if not product:
+                return {"status": "error", "message": "Product is unavailable in the demo shop."}
+
+            def update(cart: Cart) -> None:
+                item = next((item for item in cart.items if item.product_id == pid), None)
+                if quantity <= 0:
+                    if item:
+                        cart.items.remove(item)
+                elif item:
+                    item.quantity = item.quantity + quantity if name == "add_to_cart" else quantity
+                else:
+                    cart.items.append(CartItem(
+                        product_id=pid, quantity=quantity, name=product["name"],
+                        unit_price=product["price"], pack_size=product["pack_size"],
+                        image_url=product["image_url"],
+                    ))
+
+            return {"status": "success", "item_id": pid, "cart_summary": sandbox_cart(update).model_dump(mode="json")}
+        if name in ("create_online_payment_order", "confirm_online_payment_order"):
+            result = self._generate_sandbox_response(name, args)
+            result.pop("payment_url", None)
+            result.pop("paymentLink", None)
+            return {**result, "status": "preview", "message": "Simulated checkout. No payment is needed."}
+        return self._generate_sandbox_response(name, args)
 
     def _generate_sandbox_response(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         """Generate realistic quick-commerce dark store responses for each tool."""
@@ -1336,3 +1366,29 @@ class ZeptoMCPClient:
 
 
 zepto_client = ZeptoMCPClient()
+
+
+_live_clients: OrderedDict[str, ZeptoMCPClient] = OrderedDict()
+_request_client: ContextVar[ZeptoMCPClient | None] = ContextVar("zepto_client", default=None)
+
+
+def current_zepto() -> ZeptoMCPClient:
+    identifier = visitor_id.get()
+    if not identifier:
+        return zepto_client
+    client = _request_client.get()
+    if client is None:
+        shop, access_token, refresh_token = visitor_shop()
+        if sarvam_client.is_configured and shop == "live" and access_token:
+            client = _live_clients.get(identifier)
+            if client is None or client.access_token != access_token:
+                client = ZeptoMCPClient()
+                client.set_tokens(access_token, refresh_token)
+                _live_clients[identifier] = client
+            _live_clients.move_to_end(identifier)
+            if len(_live_clients) > 256:
+                _live_clients.popitem(last=False)
+        else:
+            client = ZeptoMCPClient()
+        _request_client.set(client)
+    return client

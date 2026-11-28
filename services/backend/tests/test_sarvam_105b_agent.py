@@ -526,15 +526,18 @@ async def test_chat_history_api_routes_get_and_delete(client):
 
     session_id = uuid4()
 
-    voice_orchestrator.append_session_turn(session_id, "User test question", "Assistant test answer")
+    res = await client.post("/api/v1/chat/message", json={
+        "session_id": str(session_id), "message": "Find milk", "generate_audio": False,
+    })
+    assert res.status_code == 200
 
     # GET history
     get_res = await client.get(f"/api/v1/chat/history/{session_id}")
     assert get_res.status_code == 200
     data = get_res.json()
     assert data["count"] == 2
-    assert data["turns"][0]["content"] == "User test question"
-    assert data["turns"][1]["content"] == "Assistant test answer"
+    assert data["turns"][0]["content"] == "Find milk"
+    assert data["turns"][1]["content"] == res.json()["reply_text"]
 
     # DELETE history
     del_res = await client.delete(f"/api/v1/chat/history/{session_id}")

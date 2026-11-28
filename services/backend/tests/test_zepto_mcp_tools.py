@@ -56,6 +56,8 @@ async def test_each_zepto_tool_executes_successfully_and_returns_rpc_contract(cl
     """Test every Zepto MCP tool individually via POST /api/v1/zepto/mcp/call."""
     tool_name = tool_def["name"]
     input_args = tool_def.get("default_input", {})
+    if tool_name == "update_cart":
+        input_args = {"productVariantId": "z_milk_toned_1l", "quantity": 2}
 
     response = await client.post(
         "/api/v1/zepto/mcp/call",
@@ -138,16 +140,13 @@ async def test_run_all_tools_summary_endpoint(client):
 
 
 @pytest.mark.asyncio
-async def test_force_upstream_unauthenticated_captures_live_mcp_rejection(client, monkeypatch):
-    """Verify force_upstream=True executes HTTP call to Zepto endpoint and captures upstream 401."""
+async def test_force_upstream_cannot_bypass_demo_mode(client, monkeypatch):
+    """Verify force_upstream=True cannot reach live Zepto from demo mode."""
     original_post = httpx.AsyncClient.post
 
     async def mock_upstream_post(self, url, **kwargs):
         if "mcp.zepto.co.in" in str(url):
-            return httpx.Response(
-                401,
-                json={"error": "unauthorized", "error_description": "Authorization header is required"},
-            )
+            pytest.fail("Demo mode reached live Zepto")
         return await original_post(self, url, **kwargs)
 
     monkeypatch.setattr(httpx.AsyncClient, "post", mock_upstream_post)
@@ -163,16 +162,14 @@ async def test_force_upstream_unauthenticated_captures_live_mcp_rejection(client
 
     assert response.status_code == 200
     data = response.json()
-    assert data["source"] == "live_mcp"
-    assert data["status"] == "error"
-    assert data["status_code"] == 401
-    assert "unauthorized" in str(data["error"])
+    assert data["source"] == "sandbox_mock"
+    assert data["status"] == "success"
 
 
 @pytest.mark.asyncio
-async def test_authenticated_client_calls_live_mcp_successfully(client, monkeypatch):
+async def test_authenticated_client_calls_live_mcp_successfully(client, monkeypatch, connect_test_visitor):
     """Verify that when authenticated, client attaches Bearer token, negotiates session, and parses live response."""
-    zepto_client.set_tokens("live_valid_test_token_999")
+    await connect_test_visitor(client, "live_valid_test_token_999")
     original_post = httpx.AsyncClient.post
 
     async def mock_live_upstream(self, url, **kwargs):

@@ -3,7 +3,10 @@ import { useColorScheme } from 'react-native';
 
 import { Colors } from '@/constants/theme';
 
+import { useShop } from './shop-context';
+
 export default function AppTabs() {
+  const shop = useShop();
   const scheme = useColorScheme();
   const colors = Colors[scheme === 'dark' ? 'dark' : 'light'];
 
@@ -28,7 +31,7 @@ export default function AppTabs() {
         />
       </NativeTabs.Trigger>
 
-      <NativeTabs.Trigger name="zepto">
+      <NativeTabs.Trigger name="zepto" hidden={shop?.shop !== 'live'}>
         <NativeTabs.Trigger.Label>Zepto MCP</NativeTabs.Trigger.Label>
         <NativeTabs.Trigger.Icon
           src={require('@/assets/images/tabIcons/home.png')}

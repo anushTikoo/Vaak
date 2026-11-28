@@ -11,9 +11,12 @@ import {
 } from 'react-native';
 import { openBrowserAsync, WebBrowserPresentationStyle } from 'expo-web-browser';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { useShop } from '@/components/shop-context';
 import { VaakApi, CartData } from '@/services/api';
 
 export default function CartScreen() {
+  const isLive = useShop()?.shop === 'live';
+  const [demoOrder, setDemoOrder] = useState('');
   const [cart, setCart] = useState<CartData>({
     items: [],
     currency: 'INR',
@@ -44,20 +47,18 @@ export default function CartScreen() {
     fetchCart(false);
   }, [fetchCart]);
 
-  const handleUpdateQuantity = async (item: { id: string; product_id: string }, newQty: number) => {
+  const handleUpdateQuantity = async (item: { id: string }, newQty: number) => {
     try {
-      const targetId = item.product_id || item.id;
-      const updated = await VaakApi.updateCartItem(targetId, newQty);
+      const updated = await VaakApi.updateCartItem(item.id, newQty);
       setCart(updated);
     } catch (err) {
       console.error('Failed to update quantity:', err);
     }
   };
 
-  const handleRemove = async (item: { id: string; product_id: string }) => {
+  const handleRemove = async (item: { id: string }) => {
     try {
-      const targetId = item.product_id || item.id;
-      const updated = await VaakApi.deleteCartItem(targetId);
+      const updated = await VaakApi.deleteCartItem(item.id);
       setCart(updated);
     } catch (err) {
       console.error('Failed to remove item:', err);
@@ -70,6 +71,11 @@ export default function CartScreen() {
       const result = await VaakApi.checkoutOrder(true, method);
       const emptyCart = await VaakApi.getCart(true);
       setCart(emptyCart);
+
+      if (!isLive) {
+        setDemoOrder(result.message);
+        return;
+      }
 
       if (method === 'UPI' && result.payment_link) {
         setActivePaymentLink(result.payment_link);
@@ -135,6 +141,11 @@ export default function CartScreen() {
       return;
     }
 
+    if (!isLive) {
+      void executeOrder('COD');
+      return;
+    }
+
     if (paymentMethod === 'UPI') {
       Alert.alert(
         '⚠️ WARNING: Initiating Real Order',
@@ -191,7 +202,9 @@ export default function CartScreen() {
       ) : cart.items.length === 0 ? (
         <View style={styles.centerContainer}>
           <Text style={styles.emptyCartIcon}>🛒</Text>
-          <Text style={styles.emptyTitle}>Your cart is empty</Text>
+          <Text accessibilityLiveRegion="polite" style={styles.emptyTitle}>
+            {demoOrder || 'Your cart is empty'}
+          </Text>
           <Text style={styles.emptySubtitle}>
             Go to the Voice tab and speak: "I need milk, eggs, and bread"
           </Text>
@@ -251,54 +264,57 @@ export default function CartScreen() {
           </View>
 
           {/* Payment Method Selector */}
-          <View style={styles.paymentMethodCard}>
-            <Text style={styles.paymentMethodTitle}>Select Payment Method</Text>
-            <View style={styles.paymentMethodOptions}>
-              <TouchableOpacity
-                style={[
-                  styles.paymentOptionButton,
-                  paymentMethod === 'UPI' && styles.paymentOptionSelected,
-                ]}
-                onPress={() => setPaymentMethod('UPI')}
-              >
-                <Text style={styles.paymentOptionIcon}>⚡</Text>
-                <View style={styles.paymentOptionTextContainer}>
-                  <Text
-                    style={[
-                      styles.paymentOptionLabel,
-                      paymentMethod === 'UPI' && styles.paymentOptionTextSelected,
-                    ]}
-                  >
-                    UPI / Online (Juspay)
-                  </Text>
-                  <Text style={styles.paymentOptionSub}>Google Pay, PhonePe, Paytm, BHIM</Text>
-                </View>
-                {paymentMethod === 'UPI' && <Text style={styles.checkIcon}>✓</Text>}
-              </TouchableOpacity>
+          {isLive && (
+            <View style={styles.paymentMethodCard}>
+              <Text style={styles.paymentMethodTitle}>Select Payment Method</Text>
+              <View style={styles.paymentMethodOptions}>
+                <TouchableOpacity
+                  style={[
+                    styles.paymentOptionButton,
+                    paymentMethod === 'UPI' && styles.paymentOptionSelected,
+                  ]}
+                  onPress={() => setPaymentMethod('UPI')}
+                >
+                  <Text style={styles.paymentOptionIcon}>⚡</Text>
+                  <View style={styles.paymentOptionTextContainer}>
+                    <Text
+                      style={[
+                        styles.paymentOptionLabel,
+                        paymentMethod === 'UPI' && styles.paymentOptionTextSelected,
+                      ]}
+                    >
+                      UPI / Online (Juspay)
+                    </Text>
+                    <Text style={styles.paymentOptionSub}>Google Pay, PhonePe, Paytm, BHIM</Text>
+                  </View>
+                  {paymentMethod === 'UPI' && <Text style={styles.checkIcon}>✓</Text>}
+                </TouchableOpacity>
 
-              <TouchableOpacity
-                style={[
-                  styles.paymentOptionButton,
-                  paymentMethod === 'COD' && styles.paymentOptionSelected,
-                ]}
-                onPress={() => setPaymentMethod('COD')}
-              >
-                <Text style={styles.paymentOptionIcon}>💵</Text>
-                <View style={styles.paymentOptionTextContainer}>
-                  <Text
-                    style={[
-                      styles.paymentOptionLabel,
-                      paymentMethod === 'COD' && styles.paymentOptionTextSelected,
-                    ]}
-                  >
-                    Cash on Delivery (COD)
-                  </Text>
-                  <Text style={styles.paymentOptionSub}>Pay cash to delivery partner</Text>
-                </View>
-                {paymentMethod === 'COD' && <Text style={styles.checkIcon}>✓</Text>}
-              </TouchableOpacity>
+                <TouchableOpacity
+                  style={[
+                    styles.paymentOptionButton,
+                    paymentMethod === 'COD' && styles.paymentOptionSelected,
+                  ]}
+                  onPress={() => setPaymentMethod('COD')}
+                >
+                  <Text style={styles.paymentOptionIcon}>💵</Text>
+                  <View style={styles.paymentOptionTextContainer}>
+                    <Text
+                      style={[
+                        styles.paymentOptionLabel,
+                        paymentMethod === 'COD' && styles.paymentOptionTextSelected,
+                      ]}
+                    >
+                      Cash on Delivery (COD)
+                    </Text>
+                    <Text style={styles.paymentOptionSub}>Pay cash to delivery partner</Text>
+                  </View>
+                  {paymentMethod === 'COD' && <Text style={styles.checkIcon}>✓</Text>}
+                </TouchableOpacity>
+              </View>
             </View>
-          </View>
+
+          )}
 
           {/* Active UPI Payment Banner */}
           {activePaymentLink && (
@@ -336,7 +352,7 @@ export default function CartScreen() {
               <ActivityIndicator color="#FFFFFF" />
             ) : (
               <Text style={styles.confirmButtonText}>
-                {paymentMethod === 'UPI'
+                {!isLive ? 'Place Simulated Order' : paymentMethod === 'UPI'
                   ? `⚡ Confirm & Pay with UPI (₹${cart.subtotal.toFixed(2)}) →`
                   : `💵 Confirm Order with COD (₹${cart.subtotal.toFixed(2)}) →`}
               </Text>

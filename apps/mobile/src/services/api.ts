@@ -9,6 +9,10 @@ function getApiBaseUrl(): string {
     return process.env.EXPO_PUBLIC_API_URL;
   }
 
+  if (Platform.OS === 'web' && process.env.EXPO_PUBLIC_SAME_ORIGIN === 'true') {
+    return '';
+  }
+
   // 2. Web browser on development computer
   if (Platform.OS === 'web') {
     return 'http://localhost:8000';
@@ -37,6 +41,39 @@ function getApiBaseUrl(): string {
 }
 
 export const API_BASE_URL = getApiBaseUrl();
+
+export interface ShopStatus {
+  sarvam_configured: boolean;
+  shop: 'demo' | 'live' | null;
+  zepto_available: boolean;
+  zepto_connected: boolean;
+}
+
+const visitorHeader = 'X-Vaak-Visitor';
+const visitorFile = LegacyFileSystem.documentDirectory
+  ? `${LegacyFileSystem.documentDirectory}vaak-visitor`
+  : undefined;
+let nativeVisitor: string | undefined;
+
+async function backendFetch(url: string, options?: RequestInit): Promise<Response> {
+  if (Platform.OS === 'web') {
+    return fetch(url, { ...options, credentials: 'include' });
+  }
+  const headers = new Headers(options?.headers);
+  headers.set(visitorHeader, nativeVisitor ?? '');
+  const response = await fetch(url, { ...options, headers });
+  const identifier = response.headers.get(visitorHeader);
+  if (identifier && identifier !== nativeVisitor) {
+    nativeVisitor = identifier;
+    if (visitorFile) await LegacyFileSystem.writeAsStringAsync(visitorFile, identifier);
+  }
+  return response;
+}
+
+async function responseError(response: Response, fallback: string): Promise<Error> {
+  const data = await response.json().catch(() => null);
+  return new Error(data?.error?.message || (typeof data?.detail === 'string' ? data.detail : fallback));
+}
 
 export interface ProductCardData {
   product_id: string;
@@ -193,10 +230,38 @@ export function createAbortError(message: string = 'Aborted'): Error {
   return err;
 }
 
+class SarvamConfigurationError extends Error {}
+
 export class VaakApi {
+  static async loadShop(): Promise<ShopStatus> {
+    if (Platform.OS !== 'web' && visitorFile && !nativeVisitor) {
+      const info = await LegacyFileSystem.getInfoAsync(visitorFile);
+      if (info.exists) nativeVisitor = await LegacyFileSystem.readAsStringAsync(visitorFile);
+    }
+    const response = await backendFetch(`${API_BASE_URL}/api/v1/shop`);
+    if (!response.ok) throw await responseError(response, 'Vaak could not load your shop.');
+    return response.json();
+  }
+
+  static async selectShop(shop: 'demo' | 'live'): Promise<ShopStatus> {
+    const response = await backendFetch(`${API_BASE_URL}/api/v1/shop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ shop }),
+    });
+    if (!response.ok) throw await responseError(response, 'Vaak could not open this shop.');
+    return response.json();
+  }
+
+  static async zeptoLoginUrl(): Promise<string> {
+    const response = await backendFetch(`${API_BASE_URL}/api/v1/auth/zepto/login`, { method: 'POST' });
+    if (!response.ok) throw await responseError(response, 'Zepto sign-in is unavailable.');
+    return (await response.json()).url;
+  }
+
   static async checkHealth(): Promise<{ status: string; environment?: string }> {
     try {
-      const response = await fetch(`${API_BASE_URL}/health`);
+      const response = await backendFetch(`${API_BASE_URL}/health`);
       if (!response.ok) {
         throw new Error(`Health check returned status ${response.status}`);
       }
@@ -214,7 +279,7 @@ export class VaakApi {
     signal?: AbortSignal,
     generateAudio: boolean = true
   ): Promise<ChatResponse> {
-    const response = await fetch(`${API_BASE_URL}/api/v1/chat/message`, {
+    const response = await backendFetch(`${API_BASE_URL}/api/v1/chat/message`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -229,7 +294,7 @@ export class VaakApi {
     });
 
     if (!response.ok) {
-      throw new Error(`Chat API error: ${response.statusText}`);
+      throw await responseError(response, `Chat request failed (${response.status}).`);
     }
 
     return await response.json();
@@ -240,7 +305,7 @@ export class VaakApi {
     language: string = 'en-IN',
     signal?: AbortSignal
   ): Promise<{ audio_base64: string; format: string }> {
-    const response = await fetch(`${API_BASE_URL}/api/v1/voice/tts`, {
+    const response = await backendFetch(`${API_BASE_URL}/api/v1/voice/tts`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -320,6 +385,7 @@ export class VaakApi {
           mimeType: 'audio/m4a',
           headers: {
             Accept: 'application/json',
+            [visitorHeader]: nativeVisitor ?? '',
           },
         });
         if (signal?.aborted) throw createAbortError();
@@ -327,9 +393,13 @@ export class VaakApi {
         if (result.status >= 200 && result.status < 300) {
           return JSON.parse(result.body);
         }
+        if (result.status === 503) {
+          const error = JSON.parse(result.body)?.error?.message;
+          if (error) throw new SarvamConfigurationError(error);
+        }
         throw new Error(`Voice transcribe failed with status ${result.status}: ${result.body}`);
       } catch (nativeErr: any) {
-        if (nativeErr?.name === 'AbortError' || signal?.aborted) throw nativeErr;
+        if (nativeErr instanceof SarvamConfigurationError || nativeErr?.name === 'AbortError' || signal?.aborted) throw nativeErr;
         console.warn('Legacy uploadAsync failed, falling back to File.upload:', nativeErr);
       }
     }
@@ -346,6 +416,7 @@ export class VaakApi {
           mimeType: 'audio/m4a',
           headers: {
             Accept: 'application/json',
+            [visitorHeader]: nativeVisitor ?? '',
           },
         });
         if (signal?.aborted) throw createAbortError();
@@ -353,9 +424,13 @@ export class VaakApi {
         if (result.status >= 200 && result.status < 300) {
           return JSON.parse(result.body);
         }
+        if (result.status === 503) {
+          const error = JSON.parse(result.body)?.error?.message;
+          if (error) throw new SarvamConfigurationError(error);
+        }
         throw new Error(`Voice transcribe failed with status ${result.status}: ${result.body}`);
       } catch (fileErr: any) {
-        if (fileErr?.name === 'AbortError' || signal?.aborted) throw fileErr;
+        if (fileErr instanceof SarvamConfigurationError || fileErr?.name === 'AbortError' || signal?.aborted) throw fileErr;
         console.warn('Modern File.upload failed, falling back to fetch:', fileErr);
       }
     }
@@ -377,7 +452,7 @@ export class VaakApi {
     const filename = isWebm ? 'recording.webm' : 'recording.m4a';
     formData.append('audio', blob, filename);
 
-    const response = await fetch(uploadUrl, {
+    const response = await backendFetch(uploadUrl, {
       method: 'POST',
       body: formData,
       signal,
@@ -387,7 +462,7 @@ export class VaakApi {
     });
 
     if (!response.ok) {
-      throw new Error(`Voice transcribe failed: ${response.statusText}`);
+      throw await responseError(response, `Transcription failed (${response.status}).`);
     }
 
     return await response.json();
@@ -395,7 +470,7 @@ export class VaakApi {
 
   static async getCart(refresh: boolean = false): Promise<CartData> {
     const url = refresh ? `${API_BASE_URL}/api/v1/cart?refresh=true` : `${API_BASE_URL}/api/v1/cart`;
-    const response = await fetch(url);
+    const response = await backendFetch(url);
     if (!response.ok) {
       throw new Error(`Failed to fetch cart: ${response.statusText}`);
     }
@@ -407,7 +482,7 @@ export class VaakApi {
     paymentMethod: 'COD' | 'UPI' = 'COD',
     riderTip: number = 0
   ): Promise<CheckoutResponse> {
-    const response = await fetch(`${API_BASE_URL}/api/v1/cart/checkout`, {
+    const response = await backendFetch(`${API_BASE_URL}/api/v1/cart/checkout`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -431,7 +506,7 @@ export class VaakApi {
     pack_size?: string | null;
     image_url?: string | null;
   }): Promise<CartData> {
-    const response = await fetch(`${API_BASE_URL}/api/v1/cart/items`, {
+    const response = await backendFetch(`${API_BASE_URL}/api/v1/cart/items`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(item),
@@ -443,7 +518,7 @@ export class VaakApi {
   }
 
   static async updateCartItem(itemId: string, quantity: number): Promise<CartData> {
-    const response = await fetch(`${API_BASE_URL}/api/v1/cart/items/${itemId}`, {
+    const response = await backendFetch(`${API_BASE_URL}/api/v1/cart/items/${itemId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ quantity }),
@@ -455,7 +530,7 @@ export class VaakApi {
   }
 
   static async deleteCartItem(itemId: string): Promise<CartData> {
-    const response = await fetch(`${API_BASE_URL}/api/v1/cart/items/${itemId}`, {
+    const response = await backendFetch(`${API_BASE_URL}/api/v1/cart/items/${itemId}`, {
       method: 'DELETE',
     });
     if (!response.ok) {
@@ -465,7 +540,7 @@ export class VaakApi {
   }
 
   static async getZeptoMcpTools(): Promise<ZeptoMcpToolsResponse> {
-    const response = await fetch(`${API_BASE_URL}/api/v1/zepto/mcp/tools`);
+    const response = await backendFetch(`${API_BASE_URL}/api/v1/zepto/mcp/tools`);
     if (!response.ok) {
       throw new Error(`Failed to fetch Zepto MCP tools: ${response.statusText}`);
     }
@@ -479,7 +554,7 @@ export class VaakApi {
     endpoint: string;
     headers?: Record<string, string>;
   }> {
-    const response = await fetch(`${API_BASE_URL}/api/v1/zepto/mcp/ping`);
+    const response = await backendFetch(`${API_BASE_URL}/api/v1/zepto/mcp/ping`);
     if (!response.ok) {
       throw new Error(`Failed to ping Zepto MCP: ${response.statusText}`);
     }
@@ -491,7 +566,7 @@ export class VaakApi {
     args: Record<string, any>,
     forceUpstream: boolean = false
   ): Promise<ZeptoToolCallResult> {
-    const response = await fetch(`${API_BASE_URL}/api/v1/zepto/mcp/call`, {
+    const response = await backendFetch(`${API_BASE_URL}/api/v1/zepto/mcp/call`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -507,7 +582,7 @@ export class VaakApi {
   }
 
   static async runAllZeptoToolTests(): Promise<ZeptoAllTestsReport> {
-    const response = await fetch(`${API_BASE_URL}/api/v1/zepto/mcp/run-all-tests`, {
+    const response = await backendFetch(`${API_BASE_URL}/api/v1/zepto/mcp/run-all-tests`, {
       method: 'POST',
     });
     if (!response.ok) {
@@ -517,7 +592,7 @@ export class VaakApi {
   }
 
   static async getZeptoAuthStatus(): Promise<{ is_authenticated: boolean; endpoint: string }> {
-    const response = await fetch(`${API_BASE_URL}/api/v1/auth/zepto/status`);
+    const response = await backendFetch(`${API_BASE_URL}/api/v1/auth/zepto/status`);
     if (!response.ok) {
       throw new Error(`Failed to get Zepto auth status: ${response.statusText}`);
     }

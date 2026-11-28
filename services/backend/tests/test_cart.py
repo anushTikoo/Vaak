@@ -211,21 +211,17 @@ async def test_cart_checkout_upi_flow(client):
     upi_data = upi_confirm_res.json()
     assert upi_data["is_preview"] is False
     assert upi_data["requires_confirmation"] is False
-    assert upi_data["status"] == "INITIATED"
+    assert upi_data["status"] == "confirmed"
     assert upi_data["payment_method"] == "UPI"
-    assert upi_data["payment_link"] is not None
-    assert "payments.juspay.in" in upi_data["payment_link"] or "zeptonow.com" in upi_data["payment_link"]
+    assert upi_data["payment_link"] is None
 
 
 
 @pytest.mark.asyncio
-async def test_zepto_cart_parsing_and_caching(client, monkeypatch):
+async def test_zepto_cart_parsing_and_caching(client, monkeypatch, connect_test_visitor):
     from unittest.mock import AsyncMock
 
-    from src.api.routes.cart import invalidate_cart_cache
-    from src.services.zepto.client import zepto_client
-
-    invalidate_cart_cache()
+    from src.services.zepto.client import ZeptoMCPClient
 
     mock_view_cart = AsyncMock(
         return_value={
@@ -249,8 +245,8 @@ async def test_zepto_cart_parsing_and_caching(client, monkeypatch):
         }
     )
 
-    monkeypatch.setattr(zepto_client, "access_token", "mock_test_token")
-    monkeypatch.setattr(zepto_client, "call_tool", mock_view_cart)
+    await connect_test_visitor(client, "mock_test_token")
+    monkeypatch.setattr(ZeptoMCPClient, "call_tool", mock_view_cart)
 
     # First fetch: should invoke MCP and populate cache
     res1 = await client.get("/api/v1/cart")

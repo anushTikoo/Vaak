@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
 from src.core.config import settings
+from src.services.sarvam.client import sarvam_client
 
 router = APIRouter(tags=["Health"])
 
@@ -21,7 +22,7 @@ async def api_v1_health():
         "version": "v1",
         "integrations": {
             "sarvam": "configured"
-            if settings.SARVAM_API_KEY and settings.SARVAM_API_KEY != "mock_dev_key"
+            if sarvam_client.is_configured
             else "development_mock",
             "zepto_mcp": "ready",
             "database": "configured" if settings.DATABASE_URL else "unconfigured",

@@ -66,3 +66,7 @@ services/backend/.zepto_token.json
 
 # VS Code local state
 .vscode/.ropeproject
+
+
+docs/to_add.md
+docs/DESIGN.md

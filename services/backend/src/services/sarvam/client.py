@@ -4,6 +4,8 @@ from collections import OrderedDict
 from typing import Any
 
 from src.core.config import settings
+from src.core.errors import VaakException
+from src.core.visitors import next_mock_voice_turn, visitor_id
 from src.core.logging import logger
 
 LANGUAGE_SPEAKER_MAP = {
@@ -34,6 +36,12 @@ LANGUAGE_SPEAKER_MAP = {
 }
 
 
+def _check_sarvam_response(response) -> None:
+    if response.status_code in (401, 403):
+        raise VaakException("Sarvam rejected the configured key. Check the server configuration.", 503)
+    response.raise_for_status()
+
+
 class SarvamClient:
     """Client for Sarvam AI Speech & Language APIs."""
 
@@ -58,7 +66,7 @@ class SarvamClient:
 
     @property
     def is_configured(self) -> bool:
-        return bool(self.api_key and self.api_key != "mock_dev_key")
+        return (self.api_key or "").strip() not in ("", "mock_dev_key", "your_sarvam_api_key_here")
 
     async def transcribe_audio(self, audio_bytes: bytes, language: str = "auto") -> dict:
         if not self.is_configured:
@@ -68,11 +76,16 @@ class SarvamClient:
                 "Yes, add them to my cart",
                 "Place order",
             ]
-            chosen_transcript = dev_dialogue_turns[self._dev_turn_index % len(dev_dialogue_turns)]
-            self._dev_turn_index += 1
+            identifier = visitor_id.get()
+            if identifier:
+                turn = next_mock_voice_turn(identifier)
+            else:
+                turn = self._dev_turn_index
+                self._dev_turn_index += 1
+            chosen_transcript = dev_dialogue_turns[turn % len(dev_dialogue_turns)]
 
             logger.info(
-                f"SarvamClient (Dev Mode): Simulated Turn {self._dev_turn_index} -> '{chosen_transcript}' "
+                f"SarvamClient (Dev Mode): Simulated Turn {turn + 1} -> '{chosen_transcript}' "
                 f"({len(audio_bytes)} bytes received)"
             )
             return {
@@ -122,7 +135,7 @@ class SarvamClient:
                 headers=headers,
                 data=data,
             )
-            resp.raise_for_status()
+            _check_sarvam_response(resp)
             res_json = resp.json()
             res_transcript = res_json.get("transcript", "")
             res_lang = res_json.get("language_code")
@@ -229,7 +242,7 @@ class SarvamClient:
                 "enable_preprocessing": True,
             }
             resp = await http_client.post("https://api.sarvam.ai/text-to-speech", headers=headers, json=payload)
-            resp.raise_for_status()
+            _check_sarvam_response(resp)
             res_data = resp.json()
             if "audios" in res_data and res_data["audios"]:
                 audio_b64 = res_data["audios"][0]
@@ -336,7 +349,7 @@ class SarvamClient:
                 headers=headers,
                 json=payload,
             )
-            resp.raise_for_status()
+            _check_sarvam_response(resp)
             return resp.json()
 
     async def chat_completion_stream(
@@ -642,8 +655,21 @@ class SarvamClient:
             and not is_order_intent
             and not is_address_intent
             and not is_track_intent
-            and not is_cart_view_intent
         )
+        if is_add_intent and content.strip() == "add two packets of nandini milk and brown bread":
+            items = (("z_milk_toned_1l", 2), ("z_bread_brown_400g", 1))
+            return {"choices": [{"message": {"tool_calls": [
+                {
+                    "id": f"mock_add_{product_id}",
+                    "type": "function",
+                    "function": {
+                        "name": "update_cart",
+                        "arguments": json.dumps({"product_id": product_id, "quantity": quantity}),
+                    },
+                }
+                for product_id, quantity in items
+            ]}}]}
+
         if is_add_intent:
             target_pid = "prod_1"
             for m in messages:
@@ -914,7 +940,7 @@ class SarvamClient:
                     headers=headers,
                     json=payload,
                 )
-                resp.raise_for_status()
+                _check_sarvam_response(resp)
                 res_json = resp.json()
                 return res_json.get("translated_text", text)
         except Exception as e:

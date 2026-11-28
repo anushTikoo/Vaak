@@ -1,3 +1,4 @@
+import { useShop } from '@/components/shop-context';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   StyleSheet,
@@ -28,6 +29,8 @@ interface ConversationTurnLog {
 }
 
 export default function VoiceHomeScreen() {
+  const shop = useShop();
+  const isLive = shop?.shop === 'live';
   const router = useRouter();
   const {
     isRecording,
@@ -392,7 +395,7 @@ export default function VoiceHomeScreen() {
             uri,
             activeSessionIdRef.current,
             abortController.signal,
-            activeLanguageRef.current
+            'auto'
           );
           if (abortController.signal.aborted || currentRequestId !== requestIdRef.current) return;
 
@@ -485,7 +488,7 @@ export default function VoiceHomeScreen() {
             return;
           }
           console.error('Error processing audio:', err);
-          const errMsg = 'I heard your voice, but had trouble connecting to the backend. Please check connection.';
+          const errMsg = err instanceof Error ? err.message : 'Could not process your recording. Try again.';
           setAssistantReply(errMsg);
           speakAssistant(errMsg, 'auto', null, currentRequestId);
         } finally {
@@ -694,7 +697,7 @@ export default function VoiceHomeScreen() {
         return;
       }
       console.error('Simulation error:', err);
-      Alert.alert('Simulation Error', 'Failed to simulate voice order query.');
+      setAssistantReply(err instanceof Error ? err.message : 'Failed to simulate voice order.');
     } finally {
       if (currentRequestId === requestIdRef.current) {
         setIsProcessing(false);
@@ -711,6 +714,11 @@ export default function VoiceHomeScreen() {
       const emptyCart = await VaakApi.getCart(true);
       setCart(emptyCart);
       setShowOrderSummary(false);
+
+      if (!isLive) {
+        setAssistantReply(result.message);
+        return;
+      }
 
       if (method === 'UPI' && result.payment_link) {
         const confirmedMsg =
@@ -786,6 +794,11 @@ export default function VoiceHomeScreen() {
       return;
     }
 
+    if (!isLive) {
+      void executeConfirmOrder('COD');
+      return;
+    }
+
     if (paymentMethod === 'UPI') {
       Alert.alert(
         '⚠️ WARNING: Initiating Real Order',
@@ -842,16 +855,18 @@ export default function VoiceHomeScreen() {
             <Text style={styles.subtitle}>Voice-First Grocery Shopping • Zepto</Text>
           </View>
           <View style={styles.headerControls}>
-            <TouchableOpacity
-              onPress={() => router.push('/zepto' as any)}
-              activeOpacity={0.7}
-              style={[
-                styles.mcpToggle,
-                Platform.OS === 'web' && ({ cursor: 'pointer', userSelect: 'none' } as any),
-              ]}
-            >
-              <Text style={styles.mcpToggleText}>⚡ Zepto MCP</Text>
-            </TouchableOpacity>
+            {isLive && (
+              <TouchableOpacity
+                onPress={() => router.push('/zepto' as any)}
+                activeOpacity={0.7}
+                style={[
+                  styles.mcpToggle,
+                  Platform.OS === 'web' && ({ cursor: 'pointer', userSelect: 'none' } as any),
+                ]}
+              >
+                <Text style={styles.mcpToggleText}>⚡ Zepto MCP</Text>
+              </TouchableOpacity>
+            )}
 
             <TouchableOpacity
               onPress={runMicDiagnostic}
@@ -895,6 +910,16 @@ export default function VoiceHomeScreen() {
             </TouchableOpacity>
           </View>
         </View>
+
+        {!shop?.sarvam_configured && (
+          <TouchableOpacity
+            accessibilityRole="button"
+            style={styles.diagSimulateButton}
+            onPress={() => handleSimulateVoiceQuery()}
+            disabled={isProcessing}>
+            <Text style={styles.diagSimulateButtonText}>Simulate Order</Text>
+          </TouchableOpacity>
+        )}
 
         {/* Microphone Diagnostic & Audio Loopback Panel */}
         {showDiagnostics && (
@@ -1179,10 +1204,13 @@ export default function VoiceHomeScreen() {
               </TouchableOpacity>
             </View>
 
-            <View style={styles.summaryAddress}>
-              <Text style={styles.summaryAddressLabel}>Delivery to:</Text>
-              <Text style={styles.summaryAddressText}>📍 Saved Address (Home) • 10 Mins Delivery</Text>
-            </View>
+            {isLive && (
+              <View style={styles.summaryAddress}>
+                <Text style={styles.summaryAddressLabel}>Delivery to:</Text>
+                <Text style={styles.summaryAddressText}>📍 Saved Address (Home) • 10 Mins Delivery</Text>
+              </View>
+
+            )}
 
             <View style={styles.summaryDivider} />
 
@@ -1203,54 +1231,57 @@ export default function VoiceHomeScreen() {
             </View>
 
             {/* Payment Method Selector in Order Summary Modal */}
-            <View style={styles.modalPaymentCard}>
-              <Text style={styles.modalPaymentTitle}>Payment Method</Text>
-              <View style={styles.modalPaymentOptions}>
-                <TouchableOpacity
-                  style={[
-                    styles.modalPaymentOption,
-                    paymentMethod === 'UPI' && styles.modalPaymentSelected,
-                  ]}
-                  onPress={() => setPaymentMethod('UPI')}
-                >
-                  <Text style={styles.modalPaymentIcon}>⚡</Text>
-                  <View style={{ flex: 1 }}>
-                    <Text
-                      style={[
-                        styles.modalPaymentLabel,
-                        paymentMethod === 'UPI' && styles.modalPaymentLabelSelected,
-                      ]}
-                    >
-                      UPI / Online (Juspay)
-                    </Text>
-                    <Text style={styles.modalPaymentSub}>Google Pay, PhonePe, Paytm, BHIM</Text>
-                  </View>
-                  {paymentMethod === 'UPI' && <Text style={styles.modalPaymentCheck}>✓</Text>}
-                </TouchableOpacity>
+            {isLive && (
+              <View style={styles.modalPaymentCard}>
+                <Text style={styles.modalPaymentTitle}>Payment Method</Text>
+                <View style={styles.modalPaymentOptions}>
+                  <TouchableOpacity
+                    style={[
+                      styles.modalPaymentOption,
+                      paymentMethod === 'UPI' && styles.modalPaymentSelected,
+                    ]}
+                    onPress={() => setPaymentMethod('UPI')}
+                  >
+                    <Text style={styles.modalPaymentIcon}>⚡</Text>
+                    <View style={{ flex: 1 }}>
+                      <Text
+                        style={[
+                          styles.modalPaymentLabel,
+                          paymentMethod === 'UPI' && styles.modalPaymentLabelSelected,
+                        ]}
+                      >
+                        UPI / Online (Juspay)
+                      </Text>
+                      <Text style={styles.modalPaymentSub}>Google Pay, PhonePe, Paytm, BHIM</Text>
+                    </View>
+                    {paymentMethod === 'UPI' && <Text style={styles.modalPaymentCheck}>✓</Text>}
+                  </TouchableOpacity>
 
-                <TouchableOpacity
-                  style={[
-                    styles.modalPaymentOption,
-                    paymentMethod === 'COD' && styles.modalPaymentSelected,
-                  ]}
-                  onPress={() => setPaymentMethod('COD')}
-                >
-                  <Text style={styles.modalPaymentIcon}>💵</Text>
-                  <View style={{ flex: 1 }}>
-                    <Text
-                      style={[
-                        styles.modalPaymentLabel,
-                        paymentMethod === 'COD' && styles.modalPaymentLabelSelected,
-                      ]}
-                    >
-                      Cash on Delivery (COD)
-                    </Text>
-                    <Text style={styles.modalPaymentSub}>Pay cash to delivery partner</Text>
-                  </View>
-                  {paymentMethod === 'COD' && <Text style={styles.modalPaymentCheck}>✓</Text>}
-                </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[
+                      styles.modalPaymentOption,
+                      paymentMethod === 'COD' && styles.modalPaymentSelected,
+                    ]}
+                    onPress={() => setPaymentMethod('COD')}
+                  >
+                    <Text style={styles.modalPaymentIcon}>💵</Text>
+                    <View style={{ flex: 1 }}>
+                      <Text
+                        style={[
+                          styles.modalPaymentLabel,
+                          paymentMethod === 'COD' && styles.modalPaymentLabelSelected,
+                        ]}
+                      >
+                        Cash on Delivery (COD)
+                      </Text>
+                      <Text style={styles.modalPaymentSub}>Pay cash to delivery partner</Text>
+                    </View>
+                    {paymentMethod === 'COD' && <Text style={styles.modalPaymentCheck}>✓</Text>}
+                  </TouchableOpacity>
+                </View>
               </View>
-            </View>
+
+            )}
 
             <TouchableOpacity
               style={[
@@ -1264,15 +1295,15 @@ export default function VoiceHomeScreen() {
                 <ActivityIndicator color="#FFFFFF" />
               ) : (
                 <Text style={styles.confirmButtonText}>
-                  {paymentMethod === 'UPI'
+                  {!isLive ? 'Place Simulated Order' : paymentMethod === 'UPI'
                     ? '⚡ Confirm & Pay with UPI (Juspay)'
                     : '💵 Confirm & Place Order (COD)'}
                 </Text>
               )}
             </TouchableOpacity>
-            <Text style={styles.confirmNotice}>
-              ⚠️ Orders require explicit warning confirmation before actual placement.
-            </Text>
+            {isLive && (
+              <Text style={styles.confirmNotice}>Orders require explicit confirmation.</Text>
+            )}
           </View>
         )}
 

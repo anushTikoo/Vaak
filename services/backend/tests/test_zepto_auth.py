@@ -4,18 +4,14 @@ import httpx
 import pytest
 
 from src.api.routes import auth as auth_routes
-from src.services.zepto.client import zepto_client
+from src.services.sarvam.client import sarvam_client
 
 
 @pytest.fixture(autouse=True)
-def reset_zepto_client():
-    """Ensure zepto_client is in clean state before and after each test."""
-    zepto_client.access_token = None
-    zepto_client.refresh_token = None
+def configure_oauth(monkeypatch):
+    monkeypatch.setattr(sarvam_client, "api_key", "configured-test-key")
     auth_routes._ACTIVE_PKCE_SESSIONS.clear()
     yield
-    zepto_client.access_token = None
-    zepto_client.refresh_token = None
     auth_routes._ACTIVE_PKCE_SESSIONS.clear()
 
 
@@ -64,6 +60,7 @@ async def test_zepto_callback_exchanges_code_for_token_and_sets_authenticated(cl
         assert "code_verifier" in data
         return httpx.Response(
             200,
+            request=httpx.Request("POST", _url),
             json={
                 "access_token": "mock_live_zepto_token_xyz",
                 "refresh_token": "mock_refresh_token_abc",
@@ -77,9 +74,7 @@ async def test_zepto_callback_exchanges_code_for_token_and_sets_authenticated(cl
     callback_resp = await client.get(f"/api/v1/auth/zepto/callback?code=test_auth_code&state={state}")
 
     assert callback_resp.status_code == 200
-    assert "Connected to Zepto!" in callback_resp.text
-    assert zepto_client.is_authenticated is True
-    assert zepto_client.access_token == "mock_live_zepto_token_xyz"
+    assert "Connected to Zepto" in callback_resp.text
 
     # 4. Status endpoint reflects authentication
     status_resp = await client.get("/api/v1/auth/zepto/status")
@@ -99,12 +94,12 @@ async def test_zepto_callback_handles_upstream_token_error(client, monkeypatch):
     state = params["state"][0]
 
     async def mock_token_post_error(_self, _url, **_kwargs):
-        return httpx.Response(400, json={"error": "invalid_grant", "error_description": "Code expired"})
+        return httpx.Response(400, request=httpx.Request("POST", _url), json={"error": "invalid_grant", "error_description": "Code expired"})
 
     monkeypatch.setattr(httpx.AsyncClient, "post", mock_token_post_error)
 
     callback_resp = await client.get(f"/api/v1/auth/zepto/callback?code=expired_code&state={state}")
 
     assert callback_resp.status_code == 400
-    assert "Authentication Failed" in callback_resp.text
-    assert zepto_client.is_authenticated is False
+    assert "Zepto sign-in failed" in callback_resp.text
+    assert not (await client.get("/api/v1/auth/zepto/status")).json()["is_authenticated"]

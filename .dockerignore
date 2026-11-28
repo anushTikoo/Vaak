@@ -1,0 +1,14 @@
+**
+!package.json
+!package-lock.json
+!apps/
+!apps/mobile/
+!apps/mobile/**
+!docker/
+!docker/**
+**/node_modules
+**/.expo
+**/dist
+**/.env
+**/.env.*
+**/.zepto_token.json

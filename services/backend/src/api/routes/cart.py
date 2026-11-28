@@ -5,6 +5,7 @@ from uuid import NAMESPACE_DNS, UUID, uuid5
 
 from fastapi import APIRouter, HTTPException, status
 
+from src.core.visitors import sandbox_cart, visitor_id
 from src.schemas.cart import (
     AddCartItemRequest,
     Cart,
@@ -14,7 +15,7 @@ from src.schemas.cart import (
     CheckoutResponse,
     UpdateCartItemRequest,
 )
-from src.services.zepto.client import zepto_client
+from src.services.zepto.client import current_zepto
 
 logger = logging.getLogger("vaak")
 
@@ -31,10 +32,22 @@ _CART_CACHE: dict[str, Any] = {
 _CART_CACHE_TTL_SECONDS = 60.0
 
 
+def _cart_cache() -> dict[str, Any]:
+    return current_zepto().cart_cache if visitor_id.get() else _CART_CACHE
+
+
+def _demo_cart(update=None) -> Cart:
+    if visitor_id.get():
+        return sandbox_cart(update)
+    if update:
+        update(_DEVELOPMENT_CART)
+    return _DEVELOPMENT_CART
+
+
 def invalidate_cart_cache() -> None:
     """Invalidate backend cart cache to force fresh fetch on next query."""
-    _CART_CACHE["cart"] = None
-    _CART_CACHE["timestamp"] = 0.0
+    _cart_cache()["cart"] = None
+    _cart_cache()["timestamp"] = 0.0
 
 
 def _parse_zepto_cart(tool_result: dict[str, Any]) -> Cart:
@@ -82,33 +95,36 @@ async def get_cart(refresh: bool = False):
     If connected to Zepto MCP, queries the live cart with 60s TTL caching.
     Pass ?refresh=true to bypass cache and query Zepto MCP directly.
     """
-    if zepto_client.is_authenticated:
+    if current_zepto().is_authenticated:
         now = time.time()
         if (
             not refresh
-            and _CART_CACHE["cart"] is not None
-            and (now - _CART_CACHE["timestamp"] < _CART_CACHE_TTL_SECONDS)
+            and _cart_cache()["cart"] is not None
+            and (now - _cart_cache()["timestamp"] < _CART_CACHE_TTL_SECONDS)
         ):
-            return _CART_CACHE["cart"]
+            return _cart_cache()["cart"]
 
         try:
-            tool_res = await zepto_client.call_tool("view_cart", {})
+            tool_res = await current_zepto().call_tool("view_cart", {})
+            if tool_res.get("status") == "error":
+                raise HTTPException(502, "Could not retrieve your Zepto cart.")
             cart = _parse_zepto_cart(tool_res)
-            _CART_CACHE["cart"] = cart
-            _CART_CACHE["timestamp"] = now
+            _cart_cache()["cart"] = cart
+            _cart_cache()["timestamp"] = now
             return cart
         except Exception as e:
             logger.warning(f"Failed to fetch live Zepto cart: {e}. Falling back to cached or dev cart.")
-            if _CART_CACHE["cart"] is not None:
-                return _CART_CACHE["cart"]
+            if _cart_cache()["cart"] is not None:
+                return _cart_cache()["cart"]
+            raise HTTPException(502, "Could not retrieve your Zepto cart.") from e
 
-    return _DEVELOPMENT_CART
+    return _demo_cart()
 
 
 @router.post("/items", response_model=Cart, status_code=status.HTTP_201_CREATED)
 async def add_item_to_cart(item_in: AddCartItemRequest):
     """Add a product to the cart or increase quantity if already present."""
-    if zepto_client.is_authenticated:
+    if current_zepto().is_authenticated:
         current_cart = await get_cart(refresh=False)
         target_qty = item_in.quantity
         for existing in current_cart.items:
@@ -116,34 +132,27 @@ async def add_item_to_cart(item_in: AddCartItemRequest):
                 target_qty = existing.quantity + item_in.quantity
                 break
 
-        await zepto_client.call_tool(
+        await current_zepto().call_tool(
             "update_cart",
             {"productVariantId": item_in.product_id, "quantity": target_qty},
         )
         invalidate_cart_cache()
         return await get_cart(refresh=True)
 
-    for item in _DEVELOPMENT_CART.items:
-        if item.product_id == item_in.product_id:
-            item.quantity += item_in.quantity
-            return _DEVELOPMENT_CART
+    def add(cart: Cart) -> None:
+        for item in cart.items:
+            if item.product_id == item_in.product_id:
+                item.quantity += item_in.quantity
+                return
+        cart.items.append(CartItem(**item_in.model_dump()))
 
-    new_item = CartItem(
-        product_id=item_in.product_id,
-        name=item_in.name,
-        quantity=item_in.quantity,
-        unit_price=item_in.unit_price,
-        image_url=item_in.image_url,
-        pack_size=item_in.pack_size,
-    )
-    _DEVELOPMENT_CART.items.append(new_item)
-    return _DEVELOPMENT_CART
+    return _demo_cart(add)
 
 
 @router.patch("/items/{item_id}", response_model=Cart)
 async def update_cart_item(item_id: UUID, update_in: UpdateCartItemRequest):
     """Update quantity for a cart item. Setting quantity to 0 removes the item."""
-    if zepto_client.is_authenticated:
+    if current_zepto().is_authenticated:
         current_cart = await get_cart(refresh=False)
         matching_pid = None
         for it in current_cart.items:
@@ -154,28 +163,30 @@ async def update_cart_item(item_id: UUID, update_in: UpdateCartItemRequest):
         if not matching_pid:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cart item not found")
 
-        await zepto_client.call_tool(
+        await current_zepto().call_tool(
             "update_cart",
             {"productVariantId": matching_pid, "quantity": update_in.quantity},
         )
         invalidate_cart_cache()
         return await get_cart(refresh=True)
 
-    for i, item in enumerate(_DEVELOPMENT_CART.items):
-        if item.id == item_id:
-            if update_in.quantity == 0:
-                _DEVELOPMENT_CART.items.pop(i)
-            else:
-                item.quantity = update_in.quantity
-            return _DEVELOPMENT_CART
+    def update(cart: Cart) -> None:
+        for item in cart.items:
+            if item.id == item_id:
+                if update_in.quantity == 0:
+                    cart.items.remove(item)
+                else:
+                    item.quantity = update_in.quantity
+                return
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cart item not found")
 
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cart item not found")
+    return _demo_cart(update)
 
 
 @router.delete("/items/{item_id}", response_model=Cart)
 async def remove_cart_item(item_id: UUID):
     """Remove a specific item from the cart."""
-    if zepto_client.is_authenticated:
+    if current_zepto().is_authenticated:
         current_cart = await get_cart(refresh=False)
         matching_pid = None
         for it in current_cart.items:
@@ -186,19 +197,14 @@ async def remove_cart_item(item_id: UUID):
         if not matching_pid:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cart item not found")
 
-        await zepto_client.call_tool(
+        await current_zepto().call_tool(
             "update_cart",
             {"productVariantId": matching_pid, "quantity": 0},
         )
         invalidate_cart_cache()
         return await get_cart(refresh=True)
 
-    for i, item in enumerate(_DEVELOPMENT_CART.items):
-        if item.id == item_id:
-            _DEVELOPMENT_CART.items.pop(i)
-            return _DEVELOPMENT_CART
-
-    raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cart item not found")
+    return await update_cart_item(item_id, UpdateCartItemRequest(quantity=0))
 
 
 @router.post("/checkout", response_model=CheckoutResponse)
@@ -212,8 +218,8 @@ async def checkout_cart(req: CheckoutRequest = CheckoutRequest()):
     is_upi = req.payment_method.upper() == "UPI"
     tool_to_call = "create_online_payment_order" if is_upi else "create_order"
 
-    if zepto_client.is_authenticated:
-        tool_result = await zepto_client.call_tool(
+    if current_zepto().is_authenticated:
+        tool_result = await current_zepto().call_tool(
             tool_to_call,
             {"confirmOrder": req.confirm_order, "riderTip": req.rider_tip},
             enforce_guardrail=not req.confirm_order,
@@ -314,7 +320,17 @@ async def checkout_cart(req: CheckoutRequest = CheckoutRequest()):
             message=preview_msg,
         )
 
-    # Sandbox / Mock fallback (used during automated tests)
+    demo_cart = Cart()
+
+    def clear(cart: Cart) -> None:
+        nonlocal demo_cart
+        demo_cart = cart.model_copy(deep=True)
+        cart.items.clear()
+
+    if req.confirm_order:
+        _demo_cart(clear)
+    else:
+        demo_cart = _demo_cart()
     items_out = [
         CheckoutItem(
             name=it.name,
@@ -322,32 +338,18 @@ async def checkout_cart(req: CheckoutRequest = CheckoutRequest()):
             quantity=it.quantity,
             product_id=it.product_id,
         )
-        for it in _DEVELOPMENT_CART.items
+        for it in demo_cart.items
     ]
-    subtotal = _DEVELOPMENT_CART.subtotal
-    total_items = _DEVELOPMENT_CART.total_items
-
-    mock_payment_link = (
-        f"https://payments.juspay.in/mock-upi/order/test_{int(time.time())}"
-        if is_upi
-        else None
-    )
+    subtotal = demo_cart.subtotal
+    total_items = demo_cart.total_items
 
     if req.confirm_order:
-        _DEVELOPMENT_CART.items.clear()
-        status_str = "INITIATED" if is_upi else "confirmed"
-        msg = (
-            "Zepto UPI order created! Complete payment in your UPI app."
-            if is_upi
-            else "Your Zepto order has been placed successfully! Estimated delivery in 10 minutes."
-        )
         return CheckoutResponse(
             is_preview=False,
-            status=status_str,
+            status="confirmed",
             order_id=f"ZEP-TEST-{int(time.time())}",
             order_code=f"ZEP-CODE-{int(time.time()) % 10000}",
             payment_method="UPI" if is_upi else "COD",
-            payment_link=mock_payment_link,
             subtotal=subtotal,
             delivery_fee=0.0,
             packaging_fee=0.0,
@@ -357,14 +359,13 @@ async def checkout_cart(req: CheckoutRequest = CheckoutRequest()):
             delivery_address="Home (Test)",
             eta_minutes=10,
             requires_confirmation=False,
-            message=msg,
+            message="Simulated order placed.",
         )
 
     return CheckoutResponse(
         is_preview=True,
         status="preview",
         payment_method="UPI" if is_upi else "COD",
-        payment_link=mock_payment_link,
         subtotal=subtotal,
         delivery_fee=0.0,
         packaging_fee=0.0,

@@ -52,6 +52,33 @@ vaak/
 
 ## 4. Quick Start Commands
 
+### Docker Compose
+
+From the repository root, run:
+
+```sh
+docker compose up --build
+```
+
+Open [Vaak on port 3000](http://localhost:3000). The frontend and backend use that same port. You can check the backend at [the API health endpoint](http://localhost:3000/api/v1/health).
+
+With no `.env` file or credentials, the Voice screen opens in demo mode. Click **Simulate Order**, then open **Cart** to see the sample milk and bread. You can also record a short message to try the scripted microphone demo. Demo checkout does not charge you or create a delivery.
+
+To use real Sarvam voice and AI, copy `services/backend/.env.example` to `services/backend/.env`, fill in `SARVAM_API_KEY`, and run `docker compose up --build` from the repository root. Compose loads the optional backend file when it starts the container. Vaak opens the shop selection page before the Voice screen:
+
+- **Connect Zepto** signs in with your Zepto account. The Zepto OAuth client must allow the exact `ZEPTO_REDIRECT_URI` for this instance. Compose defaults to `http://localhost:3000/api/v1/auth/zepto/callback`.
+- **Continue without Zepto (simulated order)** uses real Sarvam with the demo shop and needs no Zepto login. Choose this if your OAuth callback is unavailable.
+
+Compose reads `SARVAM_API_KEY` and `ZEPTO_CLIENT_ID` from the shell first, the root `.env` second, and `services/backend/.env` third. To customize the Compose OAuth callback, set `ZEPTO_REDIRECT_URI` in the root `.env` or export it in your shell. The callback in the backend env file is for local development on port `8000`.
+
+After changing the env file, run `docker compose up -d` to apply the configuration. `docker compose build` only builds the images. Check [backend health](http://localhost:3000/api/v1/health) after startup. The Sarvam status is `configured` when the backend has a key and `development_mock` when it runs the scripted demo. An empty `SARVAM_API_KEY` exported in your shell overrides the file value. Run `unset SARVAM_API_KEY` to use the file.
+
+Use **Switch shop** to change your selection. The same browser or app install keeps its shop choice and cart across refreshes and backend restarts. Compose stores visitor sessions in the `visitor-data` volume. Keep that volume to retain the data. A keyless demo cart remains available if you add a Sarvam key later.
+
+### Local development without Docker
+
+The same shop selection and demo behavior apply. Run the backend and Expo app in separate terminals. Optional backend settings go in `services/backend/.env`, using that directory's `.env.example` as the template. Local Zepto OAuth defaults to the port `8000` callback. The backend uses SQLite at `services/backend/var/visitors.sqlite3` by default. Set `VISITOR_DB_PATH` to override the path.
+
 ### Root Workspace Commands
 
 ```bash
