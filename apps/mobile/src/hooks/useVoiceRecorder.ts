@@ -1,10 +1,12 @@
 import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
+import { Platform } from 'react-native';
 import {
   useAudioRecorder,
   useAudioRecorderState,
   RecordingPresets,
   requestRecordingPermissionsAsync,
   getRecordingPermissionsAsync,
+  setAudioModeAsync,
 } from 'expo-audio';
 
 export interface UseVoiceRecorderResult {
@@ -39,12 +41,18 @@ export function useVoiceRecorder(): UseVoiceRecorderResult {
   const recorder = useAudioRecorder(recordingOptions);
   const state = useAudioRecorderState(recorder, 100);
 
-  // Check initial permissions
+  // Check initial permissions and initialize iOS audio mode
   useEffect(() => {
     (async () => {
       try {
         const response = await getRecordingPermissionsAsync();
         setHasPermission(response.granted);
+        if (Platform.OS !== 'web') {
+          await setAudioModeAsync({
+            playsInSilentMode: true,
+            allowsRecording: true,
+          });
+        }
       } catch (err) {
         console.warn('Error checking recording permissions:', err);
       }
@@ -78,6 +86,14 @@ export function useVoiceRecorder(): UseVoiceRecorderResult {
       if (!granted) {
         console.warn('Microphone permission not granted');
         return;
+      }
+
+      // Explicitly configure audio session on iOS so recording is allowed
+      if (Platform.OS !== 'web') {
+        await setAudioModeAsync({
+          playsInSilentMode: true,
+          allowsRecording: true,
+        });
       }
 
       setLastRecordedUri(null);
@@ -119,6 +135,15 @@ export function useVoiceRecorder(): UseVoiceRecorderResult {
 
       const uri = stopResult?.url || recorder.uri;
       setLastRecordedUri(uri);
+
+      // Reset recording mode on iOS so audio playback routes to loudspeaker
+      if (Platform.OS !== 'web') {
+        await setAudioModeAsync({
+          playsInSilentMode: true,
+          allowsRecording: false,
+        });
+      }
+
       return uri;
     } catch (err) {
       console.error('Failed to stop recording:', err);
@@ -141,6 +166,17 @@ export function useVoiceRecorder(): UseVoiceRecorderResult {
     setLastRecordedUri(null);
     setLastRecordedDuration(0);
     recordingStartTimeRef.current = null;
+
+    if (Platform.OS !== 'web') {
+      try {
+        await setAudioModeAsync({
+          playsInSilentMode: true,
+          allowsRecording: false,
+        });
+      } catch (err) {
+        console.warn('Error resetting audio mode on cancel:', err);
+      }
+    }
   }, [recorder, state.isRecording]);
 
   return {
