@@ -1,10 +1,39 @@
 import { Platform } from 'react-native';
+import Constants from 'expo-constants';
 import * as LegacyFileSystem from 'expo-file-system/legacy';
 import { File, UploadType } from 'expo-file-system';
 
-// On Android emulator, 10.0.2.2 maps to the Linux host machine's localhost:8000
-export const API_BASE_URL =
-  Platform.OS === 'android' ? 'http://10.0.2.2:8000' : 'http://localhost:8000';
+function getApiBaseUrl(): string {
+  // 1. Explicit environment variable if configured
+  if (process.env.EXPO_PUBLIC_API_URL) {
+    return process.env.EXPO_PUBLIC_API_URL;
+  }
+
+  // 2. Web browser on development computer
+  if (Platform.OS === 'web') {
+    return 'http://localhost:8000';
+  }
+
+  // 3. Extract the dev server host IP (e.g. from Expo Go / Metro)
+  // On a physical iPhone or Android device, hostUri provides the computer's LAN IP
+  const hostUri =
+    Constants.expoConfig?.hostUri ||
+    (Constants as any).manifest2?.extra?.expoClient?.hostUri;
+  const host = hostUri?.split(':')[0];
+  if (host && host !== 'localhost' && host !== '127.0.0.1') {
+    return `http://${host}:8000`;
+  }
+
+  // 4. Android Emulator loopback fallback
+  if (Platform.OS === 'android') {
+    return 'http://10.0.2.2:8000';
+  }
+
+  // 5. iOS Simulator / Default loopback
+  return 'http://localhost:8000';
+}
+
+export const API_BASE_URL = getApiBaseUrl();
 
 export interface ProductCardData {
   product_id: string;
