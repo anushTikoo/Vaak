@@ -3,7 +3,7 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
 
-from src.schemas.cart import CheckoutResponse
+from src.schemas.cart import Cart, CheckoutResponse
 
 
 class ChatMessageRequest(BaseModel):
@@ -11,6 +11,7 @@ class ChatMessageRequest(BaseModel):
     message: str = Field(..., min_length=1, description="User prompt or transcribed speech")
     language: str = "auto"
     generate_audio: bool = True
+    review_checkout: bool = False
 
 
 class ProductCard(BaseModel):
@@ -44,4 +45,5 @@ class ChatMessageResponse(BaseModel):
     tool_logs: list[ToolExecutionLog] = Field(default_factory=list)
     payment_link: str | None = None
     order_id: str | None = None
+    reviewed_cart: Cart | None = None
     demo_order: CheckoutResponse | None = None

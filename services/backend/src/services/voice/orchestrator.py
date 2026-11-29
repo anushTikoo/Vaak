@@ -1,5 +1,7 @@
+import asyncio
 import json
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
 from unittest.mock import AsyncMock
@@ -7,14 +9,14 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 
-from src.api.routes.cart import checkout_cart, invalidate_cart_cache
+from src.api.routes.cart import checkout_cart, invalidate_cart_cache, load_cart
 from src.core.config import settings
 from src.core.errors import VaakException
 from src.core.logging import logger
 from src.core.visitors import visitor_id, visitor_shop
-from src.schemas.cart import CheckoutRequest, CheckoutResponse
+from src.schemas.cart import Cart, CheckoutRequest, CheckoutResponse
 from src.schemas.chat import ChatMessageResponse, ProductCard, ToolExecutionLog
-from src.services.sarvam.client import sarvam_client
+from src.services.sarvam.client import DEMO_VOICE_PHRASES, sarvam_client
 from src.services.zepto.client import current_zepto
 
 VAAK_105B_SYSTEM_PROMPT = """You are Vaak (वाक्), a loving, patient, and respectful AI grocery shopping
@@ -83,6 +85,8 @@ CRITICAL INSTRUCTIONS & OPERATING RULES:
   lets the user choose a payment method and finish payment. If the user explicitly rules out online
   payment or asks whether COD is available, explain the limitation without starting checkout.
 - For the demo shop, check out immediately when asked and describe delivery estimates as simulated.
+- For order tracking, use the supplied order ID or look up the latest order with `list_order_history`.
+  Use `get_order_detail` for tracking and `check_payment_status` for payment. Never invent an order ID.
 
 6. PRECISE PRODUCT SELECTION WHEN ADDING TO CART (NEVER BULK-ADD UNLESS REQUESTED):
 - When a user asks for a product and then says 'add it' or 'haan daal do', identify the specific product
@@ -99,6 +103,34 @@ EXPLICIT_LIVE_CHECKOUT_PHRASES = {
     "cash on delivery se karo", "cash on delivery se kar do", "cod se karo", "cod se kar do",
     "ऑर्डर कर दो", "ऑर्डर कैश ऑन डिलीवरी से कर दो", "कैश ऑन डिलीवरी से कर दो",
 }
+SHOPPER_CHECKOUT_PROMPT = """5. VOICE CHECKOUT:
+- Call `checkout_order` for a clear request to place or review the order in any language.
+  The app reads back the current items and total and asks for confirmation.
+- When an order review is awaiting confirmation and the shopper clearly says yes or asks to proceed,
+  call `checkout_order` with `confirm_reviewed_order: true`. This includes confirmations in a different
+  language from the review. Do not ask for another confirmation yourself.
+- Use `view_cart` for cart or price questions. Do not use the checkout tool for a cancellation,
+  a change to the order, or an ambiguous message. Cash on delivery is disabled for live Zepto.
+- For order tracking, use the supplied order ID or look up the latest order with `list_order_history`.
+  Use `get_order_detail` for tracking and `check_payment_status` for payment. Never invent an order ID.
+
+"""
+ORDER_APPROVALS = {
+    "yes", "yes please", "yes place it", "yes place order", "yes place my order", "yes confirm",
+    "yeah", "yep", "go ahead", "please do", "confirm", "हाँ", "हां", "हाँ जी", "हां जी",
+    "जी हाँ", "जी हां", "haan", "han", "ha", "ji haan", "haan ji", "kar dijiye", "कर दीजिए",
+}
+ORDER_REQUESTS = EXPLICIT_LIVE_CHECKOUT_PHRASES | {
+    "checkout", "check out", "confirm order", "confirm my order", "confirm the order",
+    "order kar do", "order kardo", "order kar dijiye", "order kardijiye",
+    "order place kar do", "order place kardo", "order place kar dijiye", "order place kardijiye",
+    "order confirm kar dijiye", "order confirm kardijiye",
+    "ऑर्डर कर दीजिए", "मेरा ऑर्डर कर दीजिए", "मेरा ऑर्डर कर दो",
+    "ऑर्डर प्लेस कर दो", "ऑर्डर प्लेस कर दीजिए", "ऑर्डर प्लेस कर दीजिये",
+    "ऑर्डर प्लेस करदीजिए", "ऑर्डर प्लेस करदीजिये", "ऑर्डर कन्फर्म कर दीजिए",
+}
+HINDI_ORDER_WORDS = re.compile(r"\b(?:haan|kar ?dijiye|kar ?do)\b")
+ORDER_REJECTION = re.compile(r"\b(?:no|don't|do not|cancel|nahin|nahi|mat)\b|नहीं|मत करो|रद्द")
 PROVIDER_CHECKOUT_TOOLS = {
     "create_order", "confirm_order_cod", "create_order_confirmed", "place_order", "checkout",
     "create_online_payment_order", "confirm_online_payment_order", "confirm_order_upi",
@@ -109,6 +141,23 @@ VOICE_CHECKOUT_TOOL = {
         "name": "checkout_order",
         "description": "Check out now when the user explicitly asks to place an order. This is a final action.",
         "parameters": {"type": "object", "properties": {}},
+    },
+}
+REVIEW_CHECKOUT_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "checkout_order",
+        "description": "Request an order review or approve the order already reviewed by the shopper.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "confirm_reviewed_order": {
+                    "type": "boolean",
+                    "description": "True only for a clear approval when a review is awaiting confirmation.",
+                },
+            },
+            "required": ["confirm_reviewed_order"],
+        },
     },
 }
 
@@ -182,6 +231,12 @@ def extract_product_cards(tool_name: str, tool_response: dict[str, Any]) -> list
     return cards
 
 
+@dataclass(frozen=True)
+class ReviewedOrder:
+    items: tuple[tuple[str, int, float], ...]
+    payable: float | None
+
+
 @dataclass
 class SessionDialogueState:
     """Structured dialogue state tracking to eliminate sliding window token bloat."""
@@ -193,6 +248,9 @@ class SessionDialogueState:
     last_referenced_product_names: list[str] = field(default_factory=list)
     turns: list[dict[str, str]] = field(default_factory=list)
     session_language: str = "en-IN"
+    reviewed_order: ReviewedOrder | None = None
+    checkout_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    checkout_started: bool = False
 
 
 class VoiceOrchestrator:
@@ -290,6 +348,7 @@ class VoiceOrchestrator:
         session_id: UUID | None = None,
         language: str = "auto",
         generate_audio: bool = True,
+        review_checkout: bool = False,
     ) -> ChatMessageResponse:
         session_uuid = session_id or uuid4()
         sid_str = str(session_uuid)
@@ -308,6 +367,18 @@ class VoiceOrchestrator:
         # 2. Language normalization and detection with session continuity
         state = self.get_session_state(sid_str)
         detected_from_msg = sarvam_client.detect_language(user_message)
+        normalized_message = " ".join(user_message.casefold().strip().rstrip(".!।?").split())
+        if review_checkout:
+            normalized_message = unicodedata.normalize("NFKC", normalized_message).replace("’", "'")
+            normalized_message = " ".join(normalized_message.replace(",", " ").split()).removeprefix("please ")
+            if detected_from_msg == "en-IN" and HINDI_ORDER_WORDS.search(normalized_message):
+                detected_from_msg = "hi-IN"
+        explicit_checkout = normalized_message in EXPLICIT_LIVE_CHECKOUT_PHRASES
+        pending_review = state.reviewed_order
+        known_confirmation = bool(pending_review) and normalized_message in ORDER_REQUESTS | ORDER_APPROVALS
+        review_request = review_checkout and (
+            known_confirmation or normalized_message in ORDER_REQUESTS or normalized_message == "review my order"
+        )
 
         # Check if user message is a short follow-up intent that should retain active session language
         is_short_followup = bool(
@@ -333,7 +404,9 @@ class VoiceOrchestrator:
             # If user message clearly has Indic characters or keywords, respect the message's Indic language over en-IN
             if normalized == "en-IN" and detected_from_msg != "en-IN":
                 target_lang = detected_from_msg
-            elif normalized == "en-IN" and state.session_language != "en-IN" and is_short_followup:
+            elif (
+                not review_request and normalized == "en-IN" and state.session_language != "en-IN" and is_short_followup
+            ):
                 target_lang = state.session_language
             else:
                 target_lang = normalized
@@ -346,12 +419,17 @@ class VoiceOrchestrator:
         is_live = zepto.is_authenticated
         tools = [
             tool for tool in zepto.get_chat_tools() if tool["function"]["name"] not in PROVIDER_CHECKOUT_TOOLS
-        ] + [VOICE_CHECKOUT_TOOL]
+        ] + [REVIEW_CHECKOUT_TOOL if review_checkout else VOICE_CHECKOUT_TOOL]
 
         # Build context from dialogue state: 1-sentence rolling summary + recent product IDs & names
         reply_language = "English (en-IN)" if target_lang == "en-IN" else target_lang
+        system_prompt = VAAK_105B_SYSTEM_PROMPT
+        if review_checkout:
+            checkout_start = system_prompt.index("5. VOICE CHECKOUT:")
+            checkout_end = system_prompt.index("6. PRECISE PRODUCT")
+            system_prompt = system_prompt[:checkout_start] + SHOPPER_CHECKOUT_PROMPT + system_prompt[checkout_end:]
         system_content = (
-            f"{VAAK_105B_SYSTEM_PROMPT}\n\n"
+            f"{system_prompt}\n\n"
             f"Write the reply in {reply_language}. Match this language even if earlier turns, "
             "examples, or tool results use a different language."
         )
@@ -359,6 +437,8 @@ class VoiceOrchestrator:
             "This is the live Zepto shop. Cash on delivery is disabled."
             if is_live else "This is the simulated shop. No payment or delivery takes place."
         ]
+        if review_checkout and pending_review:
+            context_notes.append("The shopper has heard an order review and their approval is pending.")
         if state.rolling_summary:
             context_notes.append(f"Past session summary: {state.rolling_summary}")
         if state.last_referenced_product_names:
@@ -390,17 +470,25 @@ class VoiceOrchestrator:
         payment_link: str | None = None
         order_id: str | None = None
         checkout_reply: str | None = None
+        reviewed_cart: Cart | None = None
         demo_order: CheckoutResponse | None = None
 
         # 4. Invoke Sarvam 105B Conversational Model with max_tokens=256 for optimal latency
         try:
-            completion = await sarvam_client.chat_completion(
-                messages=messages,
-                tools=tools,
-                tool_choice="auto" if tools else None,
-                max_tokens=256,
-                model=settings.SARVAM_LLM_MODEL,
-            )
+            if review_request:
+                completion = {"choices": [{"message": {"tool_calls": [{
+                    "id": "explicit-checkout",
+                    "type": "function",
+                    "function": {"name": "checkout_order", "arguments": "{}"},
+                }]}}]}
+            else:
+                completion = await sarvam_client.chat_completion(
+                    messages=messages,
+                    tools=tools,
+                    tool_choice="auto" if tools else None,
+                    max_tokens=256,
+                    model=settings.SARVAM_LLM_MODEL,
+                )
         except Exception as e:
             if isinstance(e, VaakException):
                 raise
@@ -413,8 +501,7 @@ class VoiceOrchestrator:
         choice = choices[0] if choices else {}
         msg = choice.get("message") or {}
         tool_calls = msg.get("tool_calls") or []
-        normalized_message = " ".join(user_message.casefold().strip().rstrip(".!।").split())
-        if is_live and normalized_message in EXPLICIT_LIVE_CHECKOUT_PHRASES:
+        if not review_checkout and is_live and explicit_checkout:
             # Use the same checkout path even if the model answered with a question.
             tool_calls = [{
                 "id": "explicit-checkout",
@@ -431,9 +518,17 @@ class VoiceOrchestrator:
                 # Checkout already uses the current cart, so skip redundant read calls.
                 cart_changes = [
                     tc for tc in allowed_calls
-                    if tc.get("function", {}).get("name") in {"update_cart", "add_to_cart", "remove_from_cart", "clear_cart"}
+                    if tc.get("function", {}).get("name") in {
+                        "update_cart", "add_to_cart", "remove_from_cart", "clear_cart"
+                    }
                 ]
                 allowed_calls = cart_changes or checkout_calls[:1]
+            if review_checkout and not any(
+                tc.get("function", {}).get("name") == "checkout_order" for tc in allowed_calls
+            ):
+                async with state.checkout_lock:
+                    if state.reviewed_order is pending_review:
+                        state.reviewed_order = None
             clamped_msg = dict(msg)
             clamped_msg["tool_calls"] = allowed_calls
             messages.append(clamped_msg)
@@ -452,8 +547,45 @@ class VoiceOrchestrator:
 
                 if tool_name == "checkout_order":
                     try:
-                        order = await checkout_cart(CheckoutRequest(confirm_order=True, payment_method="UPI"))
+                        if review_checkout:
+                            async with state.checkout_lock:
+                                if ORDER_REJECTION.search(normalized_message):
+                                    state.reviewed_order = None
+                                    checkout_reply = "I’ll leave your order as it is."
+                                    break
+                                if state.checkout_started:
+                                    checkout_reply = (
+                                        "Your order has already been started. Check its status before trying again."
+                                    )
+                                    break
+                                current_cart, snapshot, review_reply = await self._cart_for_review(is_live)
+                                if not snapshot:
+                                    state.reviewed_order = None
+                                    checkout_reply = review_reply
+                                    break
+                                approved = known_confirmation or (
+                                    isinstance(tool_args, dict) and tool_args.get("confirm_reviewed_order") is True
+                                )
+                                if (
+                                    not approved or pending_review is None or state.reviewed_order is not pending_review
+                                    or snapshot != pending_review
+                                ):
+                                    state.reviewed_order = snapshot
+                                    reviewed_cart = current_cart
+                                    action_type = "order_confirmation_requested"
+                                    checkout_reply = review_reply
+                                    break
+                                state.reviewed_order = None
+                                # The provider can receive the order even if the response is lost.
+                                state.checkout_started = True
+                                order = await checkout_cart(CheckoutRequest(confirm_order=True, payment_method="UPI"))
+                                if not is_live:
+                                    state.checkout_started = False
+                        else:
+                            order = await checkout_cart(CheckoutRequest(confirm_order=True, payment_method="UPI"))
                     except HTTPException as exc:
+                        if review_checkout and (not is_live or exc.status_code == 400):
+                            state.checkout_started = False
                         checkout_reply = str(exc.detail)
                         tool_logs.append(ToolExecutionLog(tool_name=tool_name, status="error", summary=checkout_reply))
                         break
@@ -582,7 +714,19 @@ class VoiceOrchestrator:
                         "Would you like me to add them to your cart?"
                     )
         else:
+            if review_checkout:
+                async with state.checkout_lock:
+                    if state.reviewed_order is pending_review:
+                        state.reviewed_order = None
             final_content = msg.get("content") or "How can I help with your groceries today?"
+
+        if (
+            review_checkout and action_type == "cart_updated"
+            and not sarvam_client.api_key and user_message == DEMO_VOICE_PHRASES[1]
+        ):
+            reviewed_cart, state.reviewed_order, final_content = await self._cart_for_review(False)
+            if state.reviewed_order:
+                action_type = "order_confirmation_requested"
 
         final_text = final_content.strip() or "How can I help with your groceries today?"
         detected_reply_lang = sarvam_client.detect_language(final_text)
@@ -605,14 +749,20 @@ class VoiceOrchestrator:
         # Clean markdown formatting so React Native UI text never displays raw asterisks
         clean_reply_text = re.sub(r"[#*_`~]+", "", final_text).strip()
 
-        # 7. Prepare spoken_text for speech synthesis (<= 350 chars)
-        spoken_text = sarvam_client.sanitize_tts_text(clean_reply_text, max_chars=350)
+        # A checkout review needs room for the basket and the confirmation question.
+        is_review = reviewed_cart is not None
+        spoken_text = sarvam_client.sanitize_tts_text(clean_reply_text, max_chars=1000 if is_review else 350)
 
         # Generate spoken audio via Sarvam TTS (skipped completely when generate_audio is False)
         audio_b64: str | None = None
         if generate_audio:
             try:
-                audio_b64 = await sarvam_client.generate_speech_base64(spoken_text, language=output_lang)
+                if is_review:
+                    audio_b64 = await sarvam_client.generate_speech_base64(
+                        spoken_text, language=output_lang, max_chars=1000,
+                    )
+                else:
+                    audio_b64 = await sarvam_client.generate_speech_base64(spoken_text, language=output_lang)
             except Exception as e:
                 logger.warning(f"Sarvam TTS audio generation failed: {e}")
         else:
@@ -650,7 +800,38 @@ class VoiceOrchestrator:
             tool_logs=tool_logs,
             payment_link=payment_link,
             order_id=order_id,
+            reviewed_cart=reviewed_cart,
             demo_order=demo_order,
+        )
+
+    async def _cart_for_review(self, is_live: bool) -> tuple[Cart, ReviewedOrder | None, str]:
+        cart = (await load_cart(refresh=True, allow_cached_on_error=False)).model_copy(deep=True)
+        items = tuple(sorted((item.product_id, item.quantity, item.unit_price) for item in cart.items))
+        if not items:
+            return cart, None, "Your cart is empty. Add something before placing an order."
+        payable = None
+        if is_live:
+            preview = await checkout_cart(CheckoutRequest(payment_method="UPI"))
+            payable = preview.to_pay or None
+        total = (
+            f"The total is {payable:.2f} rupees." if payable is not None else
+            f"The items total {cart.subtotal:.2f} rupees."
+        )
+        names = []
+        chars = 0
+        for item in cart.items:
+            name = f"{item.quantity} × {item.name}"
+            chars += len(name) + 2
+            if chars > 650:
+                break
+            names.append(name)
+        if remaining := len(cart.items) - len(names):
+            names.append(f"{remaining} more {'product' if remaining == 1 else 'products'} shown on screen")
+        contents = ", ".join(names)
+        return (
+            cart,
+            ReviewedOrder(items, payable),
+            f"Just to confirm, your cart has {contents}. {total} Are you sure you want to place this order?",
         )
 
     async def _process_mock_test_intent(

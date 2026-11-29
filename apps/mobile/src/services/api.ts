@@ -102,6 +102,7 @@ export interface ChatResponse {
   detected_language?: string;
   audio_base64?: string | null;
   order_guardrail_active?: boolean;
+  reviewed_cart?: CartData | null;
   demo_order?: CheckoutResponse | null;
   tools_invoked?: string[];
   tool_logs?: ToolExecutionLog[];
@@ -280,7 +281,8 @@ export class VaakApi {
     sessionId?: string,
     language: string = 'auto',
     signal?: AbortSignal,
-    generateAudio: boolean = true
+    generateAudio: boolean = true,
+    reviewCheckout: boolean = false
   ): Promise<ChatResponse> {
     const response = await backendFetch(`${API_BASE_URL}/api/v1/chat/message`, {
       method: 'POST',
@@ -293,6 +295,7 @@ export class VaakApi {
         session_id: sessionId || null,
         language: language || 'auto',
         generate_audio: generateAudio,
+        review_checkout: reviewCheckout,
       }),
     });
 

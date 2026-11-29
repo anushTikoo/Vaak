@@ -12,4 +12,5 @@ export function useShop() {
 export const DemoOrderContext = createContext<{
   order?: CheckoutResponse;
   setOrder: (order: CheckoutResponse) => void;
+  showConfirmation: (kind: 'demo' | 'live') => void;
 } | null>(null);

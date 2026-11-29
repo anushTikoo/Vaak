@@ -1,0 +1,135 @@
+.wave {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  inset: 0;
+  pointer-events: none;
+  mask-image: linear-gradient(90deg, transparent, black 10%, black 90%, transparent);
+}
+
+@property --vaak-orb-rim {
+  syntax: '<color>';
+  inherits: false;
+  initial-value: #a45897;
+}
+
+@property --vaak-orb-tint {
+  syntax: '<color>';
+  inherits: false;
+  initial-value: #dda8d7;
+}
+
+@property --vaak-orb-shade {
+  syntax: '<color>';
+  inherits: false;
+  initial-value: #b36aa8;
+}
+
+@property --vaak-orb-light {
+  syntax: '<color>';
+  inherits: false;
+  initial-value: #fae1f4;
+}
+
+.glass {
+  --vaak-orb-rim: #a45897;
+  --vaak-orb-tint: #dda8d7;
+  --vaak-orb-shade: #b36aa8;
+  --vaak-orb-light: #fae1f4;
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  pointer-events: none;
+  overflow: hidden;
+  background:
+    radial-gradient(ellipse at 30% 17%, #ffffff 0%, #ffffffb8 10%, #ffffff00 44%),
+    radial-gradient(ellipse at 71% 82%, #ffffffe0 0%, #ffffff00 37%),
+    radial-gradient(circle at 50% 45%, #ffffffa0 0%, transparent 57%, var(--vaak-orb-shade) 98%),
+    linear-gradient(142deg, var(--vaak-orb-light), var(--vaak-orb-tint) 52%, var(--vaak-orb-shade));
+  backdrop-filter: blur(5px);
+  border: 1px solid #ffffffd9;
+  box-shadow:
+    0 20px 34px -14px #244c4866,
+    0 4px 9px #2854452e,
+    inset 0 0 0 3px #ffffffe0,
+    inset 0 0 0 8px #ffffff41,
+    inset 0 -12px 22px -12px var(--vaak-orb-rim),
+    inset 0 11px 25px #ffffffbd;
+  transition: --vaak-orb-rim 240ms ease-out, --vaak-orb-tint 240ms ease-out,
+    --vaak-orb-shade 240ms ease-out, --vaak-orb-light 240ms ease-out;
+}
+
+.glass::before {
+  content: '';
+  position: absolute;
+  inset: 6%;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  border-top-color: #fff;
+  border-bottom-color: #ffffffa8;
+  transform: rotate(-29deg);
+  filter: blur(0.6px);
+}
+
+.glass::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  background: radial-gradient(circle 44px at var(--contact-x) var(--contact-y), #ffffff80, #ffeaf34d 35%, transparent 75%);
+  transition: opacity 110ms ease-out;
+}
+
+.glass[data-pressed='true']::after {
+  opacity: 1;
+}
+
+.glass[data-phase='listening'] {
+  --vaak-orb-rim: #9c4489;
+  --vaak-orb-tint: #e4afd3;
+  --vaak-orb-shade: #ba66a0;
+  --vaak-orb-light: #ffe4f3;
+}
+
+.glass[data-phase='speaking'] {
+  --vaak-orb-rim: #157c65;
+  --vaak-orb-tint: #58d3ae;
+  --vaak-orb-shade: #249f82;
+  --vaak-orb-light: #a6f5db;
+}
+
+.glass[data-phase='working'] {
+  --vaak-orb-rim: #468d78;
+  --vaak-orb-tint: #b1e4d2;
+  --vaak-orb-shade: #6fc6ae;
+  --vaak-orb-light: #ecfff6;
+}
+
+.glass[data-phase='working']::before {
+  animation: orbit 2s linear infinite;
+}
+
+.ripple {
+  position: absolute;
+  top: var(--contact-y);
+  left: var(--contact-x);
+  width: 200%;
+  aspect-ratio: 1;
+  background: radial-gradient(circle, transparent 42%, #ffffff7d 47%, #fde0ff8c 49%, transparent 53%);
+  animation: release 680ms cubic-bezier(.16,.7,.23,1) both;
+}
+
+@keyframes release {
+  from { opacity: 0.8; transform: translate(-50%, -50%) scale(0.08); }
+  to { opacity: 0; transform: translate(-50%, -50%) scale(1.5); }
+}
+
+@keyframes orbit {
+  to { transform: rotate(331deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .glass, .glass::after { transition: none; }
+  .glass::before { animation: none; }
+  .ripple { display: none; }
+}

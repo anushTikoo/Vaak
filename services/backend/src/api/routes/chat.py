@@ -15,6 +15,7 @@ async def send_chat_message(request: ChatMessageRequest):
         session_id=request.session_id,
         language=request.language,
         generate_audio=request.generate_audio,
+        review_checkout=request.review_checkout,
     )
 
 

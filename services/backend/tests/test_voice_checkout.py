@@ -6,12 +6,16 @@ import httpx
 import pytest
 
 from src.services.sarvam.client import DEMO_VOICE_PHRASES, sarvam_client
+from src.services.zepto.client import ZeptoMCPClient
 
 
-async def chat(client, message, session_id=None):
+async def chat(client, message, session_id=None, *, review_checkout=False, language="auto"):
     response = await client.post(
         "/api/v1/chat/message",
-        json={"message": message, "session_id": session_id, "generate_audio": False},
+        json={
+            "message": message, "session_id": session_id, "generate_audio": False,
+            "review_checkout": review_checkout, "language": language,
+        },
     )
     assert response.status_code == 200
     return response.json()
@@ -161,3 +165,145 @@ async def test_keyless_demo_keeps_cart_without_explicit_order_command(client, me
     reply = await chat(client, message)
     assert reply["action_type"] != "order_placed"
     assert (await client.get("/api/v1/cart")).json()["total_items"] == 3
+
+
+async def test_shopper_checkout_reviews_changed_cart_before_placing(client):
+    async def shopper_turn(message, session_id=None):
+        response = await client.post("/api/v1/chat/message", json={
+            "message": message,
+            "session_id": session_id,
+            "generate_audio": False,
+            "review_checkout": True,
+        })
+        assert response.status_code == 200
+        return response.json()
+
+    await chat(client, "Add two packets of Nandini milk and brown bread")
+    review = await shopper_turn("Place order")
+    assert review["action_type"] == "order_confirmation_requested"
+    assert review["reviewed_cart"]["total_items"] == 3
+
+    item = review["reviewed_cart"]["items"][0]
+    response = await client.patch(f"/api/v1/cart/items/{item['id']}", json={"quantity": 3})
+    assert response.status_code == 200
+
+    stale_confirmation = await shopper_turn("Yes, place it", review["session_id"])
+    assert stale_confirmation["action_type"] == "order_confirmation_requested"
+    assert stale_confirmation["reviewed_cart"]["total_items"] == 4
+
+    placed = await shopper_turn("Place order", review["session_id"])
+    assert placed["action_type"] == "order_placed"
+    assert placed["demo_order"]["total_items"] == 4
+    duplicate = await shopper_turn("Place order", review["session_id"])
+    assert duplicate["action_type"] != "order_placed"
+
+
+@pytest.mark.parametrize(("order_request", "approval", "language"), [
+    ("order place kardijiye", "Yes", "en-IN"),
+    ("ऑर्डर प्लेस कर दीजिए", "Confirm order", "en-IN"),
+    ("Place order", "हाँ जी", "hi-IN"),
+])
+async def test_shopper_confirms_once_across_languages(client, monkeypatch, order_request, approval, language):
+    await chat(client, "Add two packets of Nandini milk and brown bread")
+    monkeypatch.setattr(sarvam_client, "api_key", "test-configured-sarvam")
+    await client.post("/api/v1/shop", json={"shop": "demo"})
+    completion = AsyncMock(return_value={"choices": [{"message": {"content": "Shall I place it?"}}]})
+    translation = AsyncMock(return_value="क्या मैं यह ऑर्डर कर दूँ?")
+    monkeypatch.setattr(sarvam_client, "chat_completion", completion)
+    monkeypatch.setattr(sarvam_client, "translate_text", translation)
+
+    review = await chat(client, order_request, review_checkout=True)
+    assert review["action_type"] == "order_confirmation_requested"
+    assert review["reviewed_cart"]["total_items"] == 3
+    review_copy = translation.await_args.kwargs["text"] if translation.await_count else review["reply_text"]
+    assert "milk" in review_copy.lower() and "bread" in review_copy.lower()
+    assert "rupees" in review_copy and "Are you sure you want to place this order?" in review_copy
+    assert review["detected_language"] == ("en-IN" if order_request == "Place order" else "hi-IN")
+
+    placed = await chat(client, approval, review["session_id"], review_checkout=True, language=language)
+    assert placed["action_type"] == "order_placed"
+    assert placed["detected_language"] == language
+    assert placed["demo_order"]["total_items"] == 3
+    completion.assert_not_awaited()
+
+
+async def test_model_can_confirm_in_another_language_and_cannot_override_rejection(client, monkeypatch):
+    await chat(client, "Add two packets of Nandini milk and brown bread")
+    monkeypatch.setattr(sarvam_client, "api_key", "test-configured-sarvam")
+    await client.post("/api/v1/shop", json={"shop": "demo"})
+    completion = AsyncMock(return_value=checkout_tool({"confirm_reviewed_order": True}))
+    monkeypatch.setattr(sarvam_client, "chat_completion", completion)
+    monkeypatch.setattr(sarvam_client, "translate_text", AsyncMock(return_value="ஆர்டர் செய்யப்பட்டது."))
+
+    review = await chat(client, "Place order", review_checkout=True)
+    rejected = await chat(client, "No, don't place it", review["session_id"], review_checkout=True)
+    assert rejected["action_type"] == "none"
+    assert (await client.get("/api/v1/cart")).json()["total_items"] == 3
+
+    request = await chat(client, "Place order", review["session_id"], review_checkout=True)
+    approved = await chat(client, "ஆம், ஆர்டர் செய்யுங்கள்", request["session_id"], review_checkout=True)
+    assert approved["action_type"] == "order_placed"
+    assert approved["detected_language"] == "ta-IN"
+    assert "approval is pending" in completion.await_args.kwargs["messages"][0]["content"]
+
+
+async def test_live_shopper_rechecks_payable_and_submits_once(client, monkeypatch, connect_test_visitor):
+    await connect_test_visitor(client, "test-zepto-token")
+    tool_calls = []
+    payable = 5400
+    payment_link = "https://pay.zeptonow.com/order/test"
+
+    async def call_tool(_client, name, args, **_kwargs):
+        tool_calls.append((name, args))
+        if name == "view_cart":
+            return {"response": {"structuredContent": {"items": [
+                {"id": "milk", "name": "Milk", "price": 2500, "quantity": 2},
+            ]}}}
+        assert name == "create_online_payment_order"
+        summary = {"toPayAmount": payable}
+        if args["confirmOrder"]:
+            summary.update(orderId="order-123", paymentLink=payment_link)
+        return {"response": {"structuredContent": {"summary": summary}}}
+
+    monkeypatch.setattr(ZeptoMCPClient, "call_tool", call_tool)
+    review = await chat(client, "confirm order", review_checkout=True)
+    assert review["action_type"] == "order_confirmation_requested"
+    assert "2 × Milk" in review["reply_text"]
+    assert "54.00 rupees" in review["reply_text"]
+    assert tool_calls[-1][1]["confirmOrder"] is False
+
+    payable = 5600
+    stale = await chat(client, "yes", review["session_id"], review_checkout=True)
+    assert stale["action_type"] == "order_confirmation_requested"
+    assert "56.00 rupees" in stale["reply_text"]
+    assert tool_calls[-1][1]["confirmOrder"] is False
+
+    placed = await chat(client, "confirm order", review["session_id"], review_checkout=True)
+    assert placed["action_type"] == "redirect_payment"
+    assert placed["payment_link"] == payment_link
+    assert placed["order_id"] == "order-123"
+    duplicate = await chat(client, "confirm order", review["session_id"], review_checkout=True)
+    assert duplicate["action_type"] == "none"
+    assert sum(args.get("confirmOrder", False) for _, args in tool_calls) == 1
+
+
+async def test_connected_shopper_can_ask_for_order_status(client, monkeypatch, connect_test_visitor):
+    await connect_test_visitor(client, "test-zepto-token")
+    completion = AsyncMock(side_effect=[
+        {"choices": [{"message": {"tool_calls": [{
+            "id": "tracking", "type": "function",
+            "function": {"name": "get_order_detail", "arguments": {"orderId": "order-123"}},
+        }]}}]},
+        {"choices": [{"message": {"content": "Your order is being packed."}}]},
+    ])
+    monkeypatch.setattr(sarvam_client, "chat_completion", completion)
+    call_tool = AsyncMock(return_value={"response": {"structuredContent": {"status": "PACKING"}}})
+    monkeypatch.setattr(ZeptoMCPClient, "call_tool", call_tool)
+
+    response = await chat(client, "Where is order order-123?", review_checkout=True)
+    assert response["reply_text"] == "Your order is being packed."
+    call_tool.assert_awaited_once_with("get_order_detail", {"orderId": "order-123"}, enforce_guardrail=True)
+    tools = completion.await_args_list[0].kwargs["tools"]
+    assert {"list_order_history", "get_order_detail", "check_payment_status"} <= {
+        tool["function"]["name"] for tool in tools
+    }

@@ -1,4 +1,5 @@
 import { DeveloperModeContext } from '@/components/developer-mode';
+import { ShopperVoice } from '@/components/shopper-voice';
 import { DemoOrderContext, useShop } from '@/components/shop-context';
 import { useState, useEffect, useCallback, useRef, useContext } from 'react';
 import {
@@ -18,10 +19,12 @@ import { useRouter } from 'expo-router';
 import { createAudioPlayer, setAudioModeAsync, AudioPlayer } from 'expo-audio';
 import * as Speech from 'expo-speech';
 import { useVoiceRecorder } from '@/hooks/useVoiceRecorder';
+import { loadReplyMeter, sampleLevel } from '@/services/voice-level';
 import { VaakApi, ProductCardData, CartData, ChatResponse, ToolExecutionLog } from '@/services/api';
 import { openBrowserAsync, WebBrowserPresentationStyle } from 'expo-web-browser';
 
 const PENDING_PAYMENT_KEY = 'vaak-pending-zepto-payment';
+const PAYMENT_LINK_KEY = 'vaak-zepto-payment-link';
 
 interface ConversationTurnLog {
   id: string;
@@ -36,6 +39,7 @@ export default function VoiceHomeScreen() {
   const developerMode = useContext(DeveloperModeContext);
   const shop = useShop();
   const demoOrder = useContext(DemoOrderContext);
+  const showConfirmation = demoOrder?.showConfirmation;
   const shopReady = Boolean(shop);
   const isLive = shop?.shop === 'live';
   const router = useRouter();
@@ -55,6 +59,10 @@ export default function VoiceHomeScreen() {
   const [backendStatus, setBackendStatus] = useState<'checking' | 'connected' | 'offline'>('checking');
   const [transcript, setTranscript] = useState<string>('');
   const [assistantReply, setAssistantReply] = useState('');
+  const [assistantSpeaking, setAssistantSpeaking] = useState(false);
+  const replyMeter = useRef<() => number>(() => 0);
+  const readReplyLevel = useCallback(() => replyMeter.current(), []);
+  const readShopperLevel = useCallback(() => Math.max(0, Math.min(1, ((metering ?? -60) + 52) / 38)), [metering]);
   const [suggestedProducts, setSuggestedProducts] = useState<ProductCardData[]>([]);
   const [cart, setCart] = useState<CartData>({ items: [], currency: 'INR', subtotal: 0, total_items: 0 });
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
@@ -65,7 +73,7 @@ export default function VoiceHomeScreen() {
   const [waitingForDemoReply, setWaitingForDemoReply] = useState(false);
   const [orderNotice, setOrderNotice] = useState('');
   const [paymentLink, setPaymentLink] = useState<string>();
-  const noticeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const shopperAction = useRef(false);
   const paymentTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const activePayment = useRef<string | undefined>(undefined);
   const pendingOrderId = useRef<string | undefined>(undefined);
@@ -124,6 +132,8 @@ export default function VoiceHomeScreen() {
       activeAudioPlayerRef.current = null;
     }
 
+    replyMeter.current = () => 0;
+    setAssistantSpeaking(false);
     setIsPlayingRecording(false);
   }, []);
 
@@ -144,7 +154,6 @@ export default function VoiceHomeScreen() {
   useEffect(() => {
     return () => {
       stopAllAudio();
-      clearTimeout(noticeTimer.current);
       clearTimeout(paymentTimer.current);
       activePayment.current = undefined;
       if (activeAbortControllerRef.current) {
@@ -228,79 +237,88 @@ export default function VoiceHomeScreen() {
             ? language
             : detectLanguageFromText(text, activeLanguageRef.current);
 
-        // 1. If audio_base64 is already provided in response, play directly to save latency
-        if (audioBase64) {
-          const audioSrc = `data:audio/wav;base64,${audioBase64}`;
+        const begin = () => {
+          if (currentReqId === requestIdRef.current && !isRecordingRef.current) setAssistantSpeaking(true);
+        };
+        let finished = false;
+        const finish = () => {
+          if (finished || currentReqId !== requestIdRef.current || isRecordingRef.current) return;
+          finished = true;
+          replyMeter.current = () => 0;
+          setAssistantSpeaking(false);
+          onFinished?.();
+        };
+
+        async function playReply(base64: string) {
+          const source = `data:audio/wav;base64,${base64}`;
           if (Platform.OS === 'web' && typeof Audio !== 'undefined') {
-            const webAudio = new Audio(audioSrc);
-            activeWebAudioRef.current = webAudio;
-            webAudio.volume = 1.0;
-            webAudio.onended = () => {
-              if (activeWebAudioRef.current === webAudio) {
+            const audio = new Audio(source);
+            activeWebAudioRef.current = audio;
+            let started = false;
+            audio.onplaying = () => {
+              started = true;
+              begin();
+            };
+            audio.onended = () => {
+              if (activeWebAudioRef.current === audio) {
                 activeWebAudioRef.current = null;
-                onFinished?.();
+                finish();
               }
             };
-            webAudio.onerror = () => onFinished?.();
-            if (!isRecordingRef.current && currentReqId === requestIdRef.current) {
-              await webAudio.play();
-            }
-            return;
-          } else {
-            const player = createAudioPlayer(audioSrc);
-            activeAudioPlayerRef.current = player;
-            player.volume = 1.0;
-            if (onFinished) {
-              player.addListener('playbackStatusUpdate', (status) => {
-                if (status.didJustFinish && activeAudioPlayerRef.current === player) onFinished();
-              });
-            }
-            if (!isRecordingRef.current && currentReqId === requestIdRef.current) {
-              player.play();
+            audio.onerror = () => {
+              if (started && activeWebAudioRef.current === audio) {
+                activeWebAudioRef.current = null;
+                finish();
+              }
+            };
+            void loadReplyMeter(audio).then((readLevel) => {
+              if (activeWebAudioRef.current === audio) replyMeter.current = readLevel;
+            }).catch(() => {});
+            try {
+              await audio.play();
+            } catch (error) {
+              if (activeWebAudioRef.current === audio) {
+                activeWebAudioRef.current = null;
+                replyMeter.current = () => 0;
+              }
+              throw error;
             }
             return;
           }
+
+          const player = createAudioPlayer(source);
+          activeAudioPlayerRef.current = player;
+          if (player.isAudioSamplingSupported) {
+            let level = 0;
+            replyMeter.current = () => level;
+            player.addListener('audioSampleUpdate', (sample) => {
+              const frames = sample.channels[0]?.frames;
+              if (frames) level = sampleLevel(frames);
+            });
+            try {
+              player.setAudioSamplingEnabled(true);
+            } catch {}
+          }
+          player.addListener('playbackStatusUpdate', (status) => {
+            if (activeAudioPlayerRef.current !== player) return;
+            if (status.didJustFinish) finish();
+            else if (status.playing) begin();
+          });
+          player.play();
         }
 
-        // 2. Try Sarvam AI Indian TTS via backend with matching language
+        if (audioBase64) {
+          await playReply(audioBase64);
+          return;
+        }
+
+        // Fetch reply audio before falling back to system speech.
         try {
-          const ttsRes = await VaakApi.textToSpeech(
-            text,
-            targetLang,
-            activeAbortControllerRef.current?.signal
-          );
+          const tts = await VaakApi.textToSpeech(text, targetLang, activeAbortControllerRef.current?.signal);
           if (isRecordingRef.current || currentReqId !== requestIdRef.current) return;
-          if (ttsRes && ttsRes.audio_base64) {
-            const audioSrc = `data:audio/wav;base64,${ttsRes.audio_base64}`;
-            if (Platform.OS === 'web' && typeof Audio !== 'undefined') {
-              const webAudio = new Audio(audioSrc);
-              activeWebAudioRef.current = webAudio;
-              webAudio.volume = 1.0;
-              webAudio.onended = () => {
-                if (activeWebAudioRef.current === webAudio) {
-                  activeWebAudioRef.current = null;
-                  onFinished?.();
-                }
-              };
-              webAudio.onerror = () => onFinished?.();
-              if (!isRecordingRef.current && currentReqId === requestIdRef.current) {
-                await webAudio.play();
-              }
-              return;
-            } else {
-              const player = createAudioPlayer(audioSrc);
-              activeAudioPlayerRef.current = player;
-              player.volume = 1.0;
-              if (onFinished) {
-                player.addListener('playbackStatusUpdate', (status) => {
-                  if (status.didJustFinish && activeAudioPlayerRef.current === player) onFinished();
-                });
-              }
-              if (!isRecordingRef.current && currentReqId === requestIdRef.current) {
-                player.play();
-              }
-              return;
-            }
+          if (tts?.audio_base64) {
+            await playReply(tts.audio_base64);
+            return;
           }
         } catch (sarvamErr: any) {
           if (sarvamErr?.name === 'AbortError' || currentReqId !== requestIdRef.current) return;
@@ -321,8 +339,9 @@ export default function VoiceHomeScreen() {
             pitch: 1.0,
             rate: 0.95,
             volume: 1.0,
-            onDone: onFinished,
-            onError: onFinished,
+            onStart: begin,
+            onDone: finish,
+            onError: finish,
           });
         } else if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
           window.speechSynthesis.cancel();
@@ -330,15 +349,21 @@ export default function VoiceHomeScreen() {
           const utterance = new SpeechSynthesisUtterance(text);
           utterance.lang = targetLang;
           utterance.rate = 1.0;
-          if (onFinished) utterance.onend = onFinished;
-          if (onFinished) utterance.onerror = onFinished;
+          utterance.onstart = begin;
+          utterance.onend = finish;
+          utterance.onerror = finish;
+          // Browser system voices expose word timing, but do not expose PCM.
+          let wordStarted = -Infinity;
+          utterance.onboundary = () => { wordStarted = performance.now(); };
+          replyMeter.current = () => Math.max(0, 0.55 * (1 - (performance.now() - wordStarted) / 220));
           if (!isRecordingRef.current && currentReqId === requestIdRef.current) {
             window.speechSynthesis.speak(utterance);
           }
-        } else onFinished?.();
+        } else finish();
       } catch (err: any) {
         if (err?.name === 'AbortError' || currentReqId !== requestIdRef.current) return;
         console.warn('Speech synthesis error:', err);
+        stopAllAudio();
         onFinished?.();
       }
     },
@@ -346,9 +371,7 @@ export default function VoiceHomeScreen() {
   );
 
   const showOrderNotice = useCallback((message: string) => {
-    clearTimeout(noticeTimer.current);
     setOrderNotice(message);
-    noticeTimer.current = setTimeout(() => setOrderNotice(''), 4500);
   }, []);
 
   useEffect(() => {
@@ -358,16 +381,30 @@ export default function VoiceHomeScreen() {
     const checkPayment = async () => {
       if (checking) return;
       try {
-        const orderId = Platform.OS === 'web'
+        const orderId = pendingOrderId.current ?? (Platform.OS === 'web'
           ? window.sessionStorage.getItem(PENDING_PAYMENT_KEY)
-          : pendingOrderId.current;
+          : undefined);
         if (!orderId) return;
         checking = true;
         if (!await VaakApi.isCheckoutPaid(orderId) || !active) return;
         pendingOrderId.current = undefined;
-        if (Platform.OS === 'web') window.sessionStorage.removeItem(PENDING_PAYMENT_KEY);
+        activeSessionIdRef.current = undefined;
+        if (Platform.OS === 'web') {
+          window.sessionStorage.removeItem(PENDING_PAYMENT_KEY);
+          window.sessionStorage.removeItem(PAYMENT_LINK_KEY);
+        }
+        clearTimeout(paymentTimer.current);
+        activePayment.current = undefined;
         setPaymentLink(undefined);
-        showOrderNotice('Order placed on Zepto');
+        showOrderNotice('');
+        showConfirmation?.('live');
+
+        try {
+          const updatedCart = await VaakApi.getCart(true);
+          if (active) setCart(updatedCart);
+        } catch (error) {
+          console.warn('Could not refresh the cart after payment:', error);
+        }
       } catch (error) {
         console.warn('Could not check Zepto payment status:', error);
       } finally {
@@ -375,15 +412,27 @@ export default function VoiceHomeScreen() {
       }
     };
 
+    checkPaymentOnReturn.current = checkPayment;
     if (Platform.OS === 'web') {
+      try {
+        const savedLink = window.sessionStorage.getItem(PAYMENT_LINK_KEY);
+        if (savedLink) {
+          // Restore the handoff after the browser returns to Vaak.
+          // eslint-disable-next-line react-hooks/set-state-in-effect
+          setPaymentLink(savedLink);
+          showOrderNotice('Zepto payment pending');
+        }
+      } catch {}
       void checkPayment();
       window.addEventListener('pageshow', checkPayment);
+      window.addEventListener('focus', checkPayment);
       return () => {
         active = false;
+        checkPaymentOnReturn.current = undefined;
         window.removeEventListener('pageshow', checkPayment);
+        window.removeEventListener('focus', checkPayment);
       };
     }
-    checkPaymentOnReturn.current = checkPayment;
     const subscription = AppState.addEventListener('change', (state) => {
       if (state === 'active') void checkPayment();
     });
@@ -392,31 +441,38 @@ export default function VoiceHomeScreen() {
       checkPaymentOnReturn.current = undefined;
       subscription.remove();
     };
-  }, [isLive, showOrderNotice]);
+  }, [isLive, showConfirmation, showOrderNotice]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' || !isLive || !paymentLink) return;
+    const timer = setInterval(() => void checkPaymentOnReturn.current?.(), 5000);
+    const stop = setTimeout(() => clearInterval(timer), 5 * 60 * 1000);
+    return () => {
+      clearInterval(timer);
+      clearTimeout(stop);
+    };
+  }, [isLive, paymentLink]);
 
   const openPaymentPage = async (link: string) => {
     clearTimeout(paymentTimer.current);
     activePayment.current = undefined;
+    showOrderNotice('Opening Zepto payment…');
     try {
       if (Platform.OS === 'web') {
-        if (pendingOrderId.current) {
-          try {
-            window.sessionStorage.setItem(PENDING_PAYMENT_KEY, pendingOrderId.current);
-          } catch {}
-        }
-        // Same-tab navigation works after an asynchronous voice response without popup permission.
         window.location.assign(link);
       } else {
         const browser = await openBrowserAsync(link, {
           presentationStyle: WebBrowserPresentationStyle.PAGE_SHEET,
           dismissButtonStyle: 'close',
         });
+        showOrderNotice('Zepto payment pending');
         if (browser.type === 'dismiss' || browser.type === 'cancel') {
           void checkPaymentOnReturn.current?.();
         }
       }
     } catch (error) {
       console.warn('Could not open Zepto payment page:', error);
+      showOrderNotice('Could not open Zepto payment. Try opening it again.');
     }
   };
 
@@ -424,11 +480,26 @@ export default function VoiceHomeScreen() {
     const link = chat.action_type === 'redirect_payment' ? chat.payment_link : null;
     if (chat.action_type !== 'order_placed' && !link) return;
     if (chat.demo_order) demoOrder?.setOrder(chat.demo_order);
-    showOrderNotice(link ? 'Zepto order started · Payment pending' : 'Simulated order placed');
-    if (!link) return;
+    if (!link) {
+      if (developerMode) showOrderNotice('Simulated order placed');
+      else showConfirmation?.('demo');
+      return;
+    }
+
+    showOrderNotice('Zepto order started · Payment pending');
 
     pendingOrderId.current = chat.order_id ?? undefined;
     setPaymentLink(link);
+    if (Platform.OS === 'web') {
+      try {
+        window.sessionStorage.setItem(PAYMENT_LINK_KEY, link);
+        if (pendingOrderId.current) {
+          window.sessionStorage.setItem(PENDING_PAYMENT_KEY, pendingOrderId.current);
+        } else {
+          window.sessionStorage.removeItem(PENDING_PAYMENT_KEY);
+        }
+      } catch {}
+    }
     activePayment.current = link;
     clearTimeout(paymentTimer.current);
     const openIfPending = () => {
@@ -486,6 +557,7 @@ export default function VoiceHomeScreen() {
 
   // Handle voice recording toggle with clean barge-in interruption
   const handleMicPress = async () => {
+    if (shopperAction.current || isProcessing || paymentLink) return;
     if (isRecording) {
       // User tapped mic to finish speaking and submit request
       setIsProcessing(true);
@@ -517,7 +589,7 @@ export default function VoiceHomeScreen() {
         if (fileSize !== null && fileSize < 200) {
           setIsProcessing(false);
           const noAudioMsg =
-            "I couldn't hear any speech (audio was empty). Please ensure your emulator microphone is enabled and speak again.";
+            "I couldn't hear you. Tap the microphone and try again.";
           setAssistantReply(noAudioMsg);
           speakAssistant(noAudioMsg, 'auto', null, currentRequestId, finishDemoReply);
           return;
@@ -560,7 +632,8 @@ export default function VoiceHomeScreen() {
             activeSessionIdRef.current,
             detectedLang,
             abortController.signal,
-            isVoiceFeedbackEnabled
+            isVoiceFeedbackEnabled,
+            isLive || !developerMode
           );
           if (abortController.signal.aborted || currentRequestId !== requestIdRef.current) return;
 
@@ -586,7 +659,7 @@ export default function VoiceHomeScreen() {
 
           // Refresh live cart so any tool updates from the 105B agent reflect in the mobile UI
           try {
-            const updatedCart = await VaakApi.getCart();
+            const updatedCart = chatRes.reviewed_cart ?? await VaakApi.getCart();
             if (!abortController.signal.aborted && currentRequestId === requestIdRef.current) {
               setCart(updatedCart);
             }
@@ -757,6 +830,8 @@ export default function VoiceHomeScreen() {
 
   // Simulate a realistic grocery query directly into the AI pipeline with barge-in support
   const handleSimulateVoiceQuery = async (query = 'Add two packets of Nandini milk and brown bread') => {
+    if (shopperAction.current || isRecording || isProcessing || paymentLink) return;
+    shopperAction.current = true;
     if (activeAbortControllerRef.current) {
       activeAbortControllerRef.current.abort();
     }
@@ -773,7 +848,8 @@ export default function VoiceHomeScreen() {
         activeSessionIdRef.current,
         'auto',
         abortController.signal,
-        isVoiceFeedbackEnabled
+        isVoiceFeedbackEnabled,
+        isLive || !developerMode
       );
       if (abortController.signal.aborted || currentRequestId !== requestIdRef.current) return;
 
@@ -796,7 +872,7 @@ export default function VoiceHomeScreen() {
 
       // Refresh live cart state
       try {
-        const updatedCart = await VaakApi.getCart();
+        const updatedCart = chatRes.reviewed_cart ?? await VaakApi.getCart();
         if (!abortController.signal.aborted && currentRequestId === requestIdRef.current) {
           setCart(updatedCart);
         }
@@ -832,6 +908,7 @@ export default function VoiceHomeScreen() {
       console.error('Simulation error:', err);
       setAssistantReply(err instanceof Error ? err.message : 'Failed to simulate voice order.');
     } finally {
+      shopperAction.current = false;
       if (currentRequestId === requestIdRef.current) {
         setIsProcessing(false);
       }
@@ -891,18 +968,20 @@ export default function VoiceHomeScreen() {
 
   if (!developerMode) {
     return (
-      <SafeAreaView style={styles.container}>
-        <View style={styles.minimalVoice}>
-          {microphone}
-          {!!assistantReply && (
-            <ScrollView style={styles.caption}>
-              <Text accessibilityLiveRegion="polite" style={styles.captionText}>{assistantReply}</Text>
-              {paymentButton}
-            </ScrollView>
-          )}
-        </View>
-        {orderToast}
-      </SafeAreaView>
+      <ShopperVoice
+        recording={isRecording}
+        assistantSpeaking={assistantSpeaking}
+        readLevel={isRecording ? readShopperLevel : readReplyLevel}
+        busy={isProcessing}
+        ready={shopReady}
+        cue={demoPhrase && !waitingForDemoReply ? demoPhrase : undefined}
+        reply={assistantReply}
+        status={orderNotice}
+        cart={cart}
+        paymentLink={paymentLink}
+        onMic={() => void handleMicPress()}
+        onPayment={() => { if (paymentLink) void openPaymentPage(paymentLink); }}
+      />
     );
   }
 
@@ -1601,11 +1680,6 @@ const styles = StyleSheet.create({
     color: '#A5B4FC',
     fontStyle: 'italic',
   },
-  minimalVoice: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
   micWithCue: { alignItems: 'center', width: '100%' },
   demoCue: {
     position: 'absolute',
@@ -1628,26 +1702,11 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
   },
   orderToastText: { color: '#FFFFFF', fontWeight: '700', textAlign: 'center' },
-  paymentLink: { color: '#A5B4FC', textAlign: 'center', paddingVertical: 8, textDecorationLine: 'underline' },
+  paymentLink: { color: '#A5B4FC', textAlign: 'center', paddingVertical: 10, paddingHorizontal: 14, backgroundColor: '#334155', borderRadius: 10 },
   orderHint: { color: '#CBD5E1', flexShrink: 1, fontSize: 13 },
   micControl: {
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  caption: {
-    position: 'absolute',
-    top: '50%',
-    marginTop: 72,
-    width: '100%',
-    maxWidth: 600,
-    maxHeight: '36%',
-    paddingHorizontal: 24,
-  },
-  captionText: {
-    color: '#E2E8F0',
-    fontSize: 16,
-    lineHeight: 23,
-    textAlign: 'center',
   },
   voiceSection: {
     alignItems: 'center',

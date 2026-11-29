@@ -258,12 +258,12 @@ class SarvamClient:
             return truncated[:last_space].rstrip(" ,;:-") + "..."
         return truncated.strip()
 
-    async def generate_speech_base64(self, text: str, language: str = "en-IN") -> str:
+    async def generate_speech_base64(self, text: str, language: str = "en-IN", *, max_chars: int = 350) -> str:
         if not text or not text.strip():
             return ""
 
         # Pre-process text and enforce character budget to minimize TTS billing and token overhead
-        sanitized_text = self.sanitize_tts_text(text)
+        sanitized_text = self.sanitize_tts_text(text, max_chars=max_chars)
         if not sanitized_text:
             return ""
 

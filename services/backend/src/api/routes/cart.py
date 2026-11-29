@@ -91,6 +91,10 @@ def _parse_zepto_cart(tool_result: dict[str, Any]) -> Cart:
 
 @router.get("", response_model=Cart)
 async def get_cart(refresh: bool = False):
+    return await load_cart(refresh)
+
+
+async def load_cart(refresh: bool = False, *, allow_cached_on_error: bool = True):
     """Retrieve current shopping cart and total.
 
     If connected to Zepto MCP, queries the live cart with 60s TTL caching.
@@ -115,7 +119,7 @@ async def get_cart(refresh: bool = False):
             return cart
         except Exception as e:
             logger.warning(f"Failed to fetch live Zepto cart: {e}. Falling back to cached or dev cart.")
-            if _cart_cache()["cart"] is not None:
+            if allow_cached_on_error and _cart_cache()["cart"] is not None:
                 return _cart_cache()["cart"]
             raise HTTPException(502, "Could not retrieve your Zepto cart.") from e
 
@@ -226,6 +230,10 @@ async def checkout_cart(req: CheckoutRequest = CheckoutRequest()):
         structured = resp_payload.get("structuredContent") or {}
 
         if tool_result.get("status") == "error" or resp_payload.get("isError"):
+            if req.confirm_order and tool_result.get("status_code", 0) >= 500:
+                raise HTTPException(
+                    502, "Zepto could not confirm the order result. Check the Zepto app before trying again."
+                )
             err_msg = ""
             content = resp_payload.get("content")
             if isinstance(content, list) and content and isinstance(content[0], dict):
@@ -272,7 +280,7 @@ async def checkout_cart(req: CheckoutRequest = CheckoutRequest()):
         )
 
         raw_to_pay = float(structured.get("toPayAmount") or summary_data.get("toPayAmount") or 0.0)
-        to_pay_val = round(raw_to_pay / 100.0, 2) if raw_to_pay >= 500 else round(raw_to_pay, 2)
+        to_pay_val = round(raw_to_pay / 100.0, 2)
         raw_sub = float(structured.get("subTotal") or summary_data.get("itemTotalAmount") or 0.0)
         sub_val = round(raw_sub / 100.0, 2) if raw_sub >= 500 else round(raw_sub, 2)
         raw_del = float(structured.get("deliveryFee") or 0.0)
@@ -286,7 +294,11 @@ async def checkout_cart(req: CheckoutRequest = CheckoutRequest()):
         if req.confirm_order:
             url = urlsplit(payment_link) if isinstance(payment_link, str) else None
             if not url or url.scheme != "https" or not url.hostname:
-                raise HTTPException(502, "Zepto did not return a payment page. Check the Zepto app before trying again.")
+                raise HTTPException(
+                    502, "Zepto did not return a payment page. Check the Zepto app before trying again."
+                )
+            if not order_id:
+                raise HTTPException(502, "Zepto did not return an order ID. Check the Zepto app before trying again.")
             invalidate_cart_cache()
             return CheckoutResponse(
                 is_preview=False,
