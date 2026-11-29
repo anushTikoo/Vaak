@@ -4,8 +4,8 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from src.core.config import settings
-from src.core.visitors import select_shop, visitor_shop
-from src.services.sarvam.client import sarvam_client
+from src.core.visitors import mock_voice_turn, select_shop, visitor_shop
+from src.services.sarvam.client import DEMO_VOICE_PHRASES, sarvam_client
 
 router = APIRouter(prefix="/api/v1/shop", tags=["Shop"])
 
@@ -23,6 +23,8 @@ async def shop_status():
         "shop": shop if configured else "demo",
         "zepto_available": configured and bool(settings.ZEPTO_CLIENT_ID),
         "zepto_connected": configured and bool(access_token),
+        **({"next_demo_phrase": DEMO_VOICE_PHRASES[mock_voice_turn() % len(DEMO_VOICE_PHRASES)]}
+           if not configured else {}),
     }
 
 

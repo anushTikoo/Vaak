@@ -75,6 +75,7 @@ async def transcribe_audio_file(
         transcript=result["transcript"],
         detected_language=result.get("detected_language"),
         confidence=result.get("confidence", 0.0),
+        next_demo_phrase=result.get("next_demo_phrase"),
     )
 
 

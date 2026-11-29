@@ -3,6 +3,8 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
 
+from src.schemas.cart import CheckoutResponse
+
 
 class ChatMessageRequest(BaseModel):
     session_id: UUID | None = None
@@ -34,7 +36,7 @@ class ChatMessageResponse(BaseModel):
     spoken_text: str | None = None
     suggested_products: list[ProductCard] = Field(default_factory=list)
     action_type: str = "none"  # "none", "cart_updated", "clarification_needed", 
-                                # "order_confirmation_requested", "redirect_payment"
+                                # "redirect_payment", "order_placed"
     detected_language: str = "en-IN"
     audio_base64: str | None = None
     order_guardrail_active: bool = False
@@ -42,3 +44,4 @@ class ChatMessageResponse(BaseModel):
     tool_logs: list[ToolExecutionLog] = Field(default_factory=list)
     payment_link: str | None = None
     order_id: str | None = None
+    demo_order: CheckoutResponse | None = None

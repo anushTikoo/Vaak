@@ -1,5 +1,6 @@
-import { useShop } from '@/components/shop-context';
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { DeveloperModeContext } from '@/components/developer-mode';
+import { DemoOrderContext, useShop } from '@/components/shop-context';
+import { useState, useEffect, useCallback, useRef, useContext } from 'react';
 import {
   StyleSheet,
   View,
@@ -9,6 +10,7 @@ import {
   ActivityIndicator,
   Animated,
   Alert,
+  AppState,
   Platform,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -16,8 +18,10 @@ import { useRouter } from 'expo-router';
 import { createAudioPlayer, setAudioModeAsync, AudioPlayer } from 'expo-audio';
 import * as Speech from 'expo-speech';
 import { useVoiceRecorder } from '@/hooks/useVoiceRecorder';
-import { VaakApi, ProductCardData, CartData, ToolExecutionLog } from '@/services/api';
+import { VaakApi, ProductCardData, CartData, ChatResponse, ToolExecutionLog } from '@/services/api';
 import { openBrowserAsync, WebBrowserPresentationStyle } from 'expo-web-browser';
+
+const PENDING_PAYMENT_KEY = 'vaak-pending-zepto-payment';
 
 interface ConversationTurnLog {
   id: string;
@@ -29,7 +33,10 @@ interface ConversationTurnLog {
 }
 
 export default function VoiceHomeScreen() {
+  const developerMode = useContext(DeveloperModeContext);
   const shop = useShop();
+  const demoOrder = useContext(DemoOrderContext);
+  const shopReady = Boolean(shop);
   const isLive = shop?.shop === 'live';
   const router = useRouter();
   const {
@@ -47,18 +54,23 @@ export default function VoiceHomeScreen() {
   // Application State
   const [backendStatus, setBackendStatus] = useState<'checking' | 'connected' | 'offline'>('checking');
   const [transcript, setTranscript] = useState<string>('');
-  const [assistantReply, setAssistantReply] = useState<string>(
-    'Namaste! What groceries would you like to order today? You can speak in Hindi, English, or any of 11 Indian languages.'
-  );
+  const [assistantReply, setAssistantReply] = useState('');
   const [suggestedProducts, setSuggestedProducts] = useState<ProductCardData[]>([]);
   const [cart, setCart] = useState<CartData>({ items: [], currency: 'INR', subtotal: 0, total_items: 0 });
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
   const [pulseAnim] = useState(new Animated.Value(1));
   const [isVoiceFeedbackEnabled, setIsVoiceFeedbackEnabled] = useState<boolean>(true);
   const [isPlayingRecording, setIsPlayingRecording] = useState<boolean>(false);
-  const [showOrderSummary, setShowOrderSummary] = useState<boolean>(false);
-  const [isPlacingOrder, setIsPlacingOrder] = useState<boolean>(false);
-  const [paymentMethod, setPaymentMethod] = useState<'UPI' | 'COD'>('UPI');
+  const [nextDemoPhrase, setNextDemoPhrase] = useState<string>();
+  const [waitingForDemoReply, setWaitingForDemoReply] = useState(false);
+  const [orderNotice, setOrderNotice] = useState('');
+  const [paymentLink, setPaymentLink] = useState<string>();
+  const noticeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const paymentTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const activePayment = useRef<string | undefined>(undefined);
+  const pendingOrderId = useRef<string | undefined>(undefined);
+  const checkPaymentOnReturn = useRef<(() => Promise<void>) | undefined>(undefined);
+  const demoPhrase = !shop?.sarvam_configured && (nextDemoPhrase ?? shop?.next_demo_phrase);
 
   // Live Zepto MCP Activity State
   const [recentToolLogs, setRecentToolLogs] = useState<ToolExecutionLog[]>([]);
@@ -132,6 +144,9 @@ export default function VoiceHomeScreen() {
   useEffect(() => {
     return () => {
       stopAllAudio();
+      clearTimeout(noticeTimer.current);
+      clearTimeout(paymentTimer.current);
+      activePayment.current = undefined;
       if (activeAbortControllerRef.current) {
         activeAbortControllerRef.current.abort();
       }
@@ -187,10 +202,14 @@ export default function VoiceHomeScreen() {
       text: string,
       language: string = 'auto',
       audioBase64?: string | null,
-      requestId?: number
+      requestId?: number,
+      onFinished?: () => void
     ) => {
       const currentReqId = requestId !== undefined ? requestId : ++requestIdRef.current;
-      if (!isVoiceFeedbackEnabled || !text || text.trim() === '') return;
+      if (!isVoiceFeedbackEnabled || !text || text.trim() === '') {
+        onFinished?.();
+        return;
+      }
       if (isRecordingRef.current || currentReqId !== requestIdRef.current) return;
 
       if (requestId === undefined) {
@@ -219,8 +238,10 @@ export default function VoiceHomeScreen() {
             webAudio.onended = () => {
               if (activeWebAudioRef.current === webAudio) {
                 activeWebAudioRef.current = null;
+                onFinished?.();
               }
             };
+            webAudio.onerror = () => onFinished?.();
             if (!isRecordingRef.current && currentReqId === requestIdRef.current) {
               await webAudio.play();
             }
@@ -229,6 +250,11 @@ export default function VoiceHomeScreen() {
             const player = createAudioPlayer(audioSrc);
             activeAudioPlayerRef.current = player;
             player.volume = 1.0;
+            if (onFinished) {
+              player.addListener('playbackStatusUpdate', (status) => {
+                if (status.didJustFinish && activeAudioPlayerRef.current === player) onFinished();
+              });
+            }
             if (!isRecordingRef.current && currentReqId === requestIdRef.current) {
               player.play();
             }
@@ -253,8 +279,10 @@ export default function VoiceHomeScreen() {
               webAudio.onended = () => {
                 if (activeWebAudioRef.current === webAudio) {
                   activeWebAudioRef.current = null;
+                  onFinished?.();
                 }
               };
+              webAudio.onerror = () => onFinished?.();
               if (!isRecordingRef.current && currentReqId === requestIdRef.current) {
                 await webAudio.play();
               }
@@ -263,6 +291,11 @@ export default function VoiceHomeScreen() {
               const player = createAudioPlayer(audioSrc);
               activeAudioPlayerRef.current = player;
               player.volume = 1.0;
+              if (onFinished) {
+                player.addListener('playbackStatusUpdate', (status) => {
+                  if (status.didJustFinish && activeAudioPlayerRef.current === player) onFinished();
+                });
+              }
               if (!isRecordingRef.current && currentReqId === requestIdRef.current) {
                 player.play();
               }
@@ -288,6 +321,8 @@ export default function VoiceHomeScreen() {
             pitch: 1.0,
             rate: 0.95,
             volume: 1.0,
+            onDone: onFinished,
+            onError: onFinished,
           });
         } else if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
           window.speechSynthesis.cancel();
@@ -295,22 +330,117 @@ export default function VoiceHomeScreen() {
           const utterance = new SpeechSynthesisUtterance(text);
           utterance.lang = targetLang;
           utterance.rate = 1.0;
+          if (onFinished) utterance.onend = onFinished;
+          if (onFinished) utterance.onerror = onFinished;
           if (!isRecordingRef.current && currentReqId === requestIdRef.current) {
             window.speechSynthesis.speak(utterance);
           }
-        }
+        } else onFinished?.();
       } catch (err: any) {
         if (err?.name === 'AbortError' || currentReqId !== requestIdRef.current) return;
         console.warn('Speech synthesis error:', err);
+        onFinished?.();
       }
     },
     [isVoiceFeedbackEnabled, detectLanguageFromText, stopAllAudio]
   );
 
+  const showOrderNotice = useCallback((message: string) => {
+    clearTimeout(noticeTimer.current);
+    setOrderNotice(message);
+    noticeTimer.current = setTimeout(() => setOrderNotice(''), 4500);
+  }, []);
+
+  useEffect(() => {
+    if (!isLive) return;
+    let active = true;
+    let checking = false;
+    const checkPayment = async () => {
+      if (checking) return;
+      try {
+        const orderId = Platform.OS === 'web'
+          ? window.sessionStorage.getItem(PENDING_PAYMENT_KEY)
+          : pendingOrderId.current;
+        if (!orderId) return;
+        checking = true;
+        if (!await VaakApi.isCheckoutPaid(orderId) || !active) return;
+        pendingOrderId.current = undefined;
+        if (Platform.OS === 'web') window.sessionStorage.removeItem(PENDING_PAYMENT_KEY);
+        setPaymentLink(undefined);
+        showOrderNotice('Order placed on Zepto');
+      } catch (error) {
+        console.warn('Could not check Zepto payment status:', error);
+      } finally {
+        checking = false;
+      }
+    };
+
+    if (Platform.OS === 'web') {
+      void checkPayment();
+      window.addEventListener('pageshow', checkPayment);
+      return () => {
+        active = false;
+        window.removeEventListener('pageshow', checkPayment);
+      };
+    }
+    checkPaymentOnReturn.current = checkPayment;
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void checkPayment();
+    });
+    return () => {
+      active = false;
+      checkPaymentOnReturn.current = undefined;
+      subscription.remove();
+    };
+  }, [isLive, showOrderNotice]);
+
+  const openPaymentPage = async (link: string) => {
+    clearTimeout(paymentTimer.current);
+    activePayment.current = undefined;
+    try {
+      if (Platform.OS === 'web') {
+        if (pendingOrderId.current) {
+          try {
+            window.sessionStorage.setItem(PENDING_PAYMENT_KEY, pendingOrderId.current);
+          } catch {}
+        }
+        // Same-tab navigation works after an asynchronous voice response without popup permission.
+        window.location.assign(link);
+      } else {
+        const browser = await openBrowserAsync(link, {
+          presentationStyle: WebBrowserPresentationStyle.PAGE_SHEET,
+          dismissButtonStyle: 'close',
+        });
+        if (browser.type === 'dismiss' || browser.type === 'cancel') {
+          void checkPaymentOnReturn.current?.();
+        }
+      }
+    } catch (error) {
+      console.warn('Could not open Zepto payment page:', error);
+    }
+  };
+
+  const presentCheckout = (chat: ChatResponse) => {
+    const link = chat.action_type === 'redirect_payment' ? chat.payment_link : null;
+    if (chat.action_type !== 'order_placed' && !link) return;
+    if (chat.demo_order) demoOrder?.setOrder(chat.demo_order);
+    showOrderNotice(link ? 'Zepto order started · Payment pending' : 'Simulated order placed');
+    if (!link) return;
+
+    pendingOrderId.current = chat.order_id ?? undefined;
+    setPaymentLink(link);
+    activePayment.current = link;
+    clearTimeout(paymentTimer.current);
+    const openIfPending = () => {
+      if (activePayment.current === link) void openPaymentPage(link);
+    };
+    paymentTimer.current = setTimeout(openIfPending, isVoiceFeedbackEnabled ? 16000 : 2500);
+    return openIfPending;
+  };
+
   // Check backend health and fetch initial cart
   const checkBackend = useCallback(async () => {
     try {
-      setBackendStatus('checking');
       await VaakApi.checkHealth();
       setBackendStatus('connected');
       const cartData = await VaakApi.getCart();
@@ -322,8 +452,8 @@ export default function VoiceHomeScreen() {
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    checkBackend();
-  }, [checkBackend]);
+    if (shopReady) checkBackend();
+  }, [checkBackend, shopReady]);
 
   // Pulsing animation when microphone is listening
   useEffect(() => {
@@ -359,6 +489,7 @@ export default function VoiceHomeScreen() {
     if (isRecording) {
       // User tapped mic to finish speaking and submit request
       setIsProcessing(true);
+      setWaitingForDemoReply(true);
       stopAllAudio();
 
       if (activeAbortControllerRef.current) {
@@ -367,6 +498,9 @@ export default function VoiceHomeScreen() {
       const abortController = new AbortController();
       activeAbortControllerRef.current = abortController;
       const currentRequestId = ++requestIdRef.current;
+      const finishDemoReply = () => {
+        if (currentRequestId === requestIdRef.current) setWaitingForDemoReply(false);
+      };
 
       const uri = await stopRecording();
       if (abortController.signal.aborted || currentRequestId !== requestIdRef.current) {
@@ -385,7 +519,7 @@ export default function VoiceHomeScreen() {
           const noAudioMsg =
             "I couldn't hear any speech (audio was empty). Please ensure your emulator microphone is enabled and speak again.";
           setAssistantReply(noAudioMsg);
-          speakAssistant(noAudioMsg, 'auto', null, currentRequestId);
+          speakAssistant(noAudioMsg, 'auto', null, currentRequestId, finishDemoReply);
           return;
         }
 
@@ -400,6 +534,7 @@ export default function VoiceHomeScreen() {
           if (abortController.signal.aborted || currentRequestId !== requestIdRef.current) return;
 
           setTranscript(result.transcript);
+          setNextDemoPhrase(result.next_demo_phrase ?? undefined);
           if (result.session_id && !activeSessionIdRef.current) {
             activeSessionIdRef.current = result.session_id;
           }
@@ -415,7 +550,7 @@ export default function VoiceHomeScreen() {
               ? 'मुझे आपकी आवाज़ साफ़ सुनाई नहीं दी। कृपया माइक दबाकर अपना ऑर्डर बोलें।'
               : "I couldn't hear any speech clearly. Please tap the mic and speak your order.";
             setAssistantReply(noAudioMsg);
-            speakAssistant(noAudioMsg, detectedLang, null, currentRequestId);
+            speakAssistant(noAudioMsg, detectedLang, null, currentRequestId, finishDemoReply);
             return;
           }
 
@@ -437,6 +572,17 @@ export default function VoiceHomeScreen() {
           }
           setAssistantReply(chatRes.reply_text);
           setSuggestedProducts(chatRes.suggested_products);
+          const onCheckoutSpoken = presentCheckout(chatRes);
+          void speakAssistant(
+            chatRes.spoken_text || chatRes.reply_text,
+            chatRes.detected_language || detectedLang,
+            chatRes.audio_base64,
+            currentRequestId,
+            () => {
+              finishDemoReply();
+              onCheckoutSpoken?.();
+            }
+          );
 
           // Refresh live cart so any tool updates from the 105B agent reflect in the mobile UI
           try {
@@ -469,20 +615,6 @@ export default function VoiceHomeScreen() {
           };
           setConversationTurnLogs((prev) => [newTurnLog, ...prev.slice(0, 19)]);
 
-          if (chatRes.order_guardrail_active || chatRes.action_type === 'order_confirmation_requested') {
-            setShowOrderSummary(true);
-          } else if (chatRes.action_type === 'redirect_payment' && chatRes.payment_link) {
-            await openBrowserAsync(chatRes.payment_link, {
-              presentationStyle: WebBrowserPresentationStyle.PAGE_SHEET,
-              dismissButtonStyle: 'close',
-            });
-          }
-          speakAssistant(
-            chatRes.spoken_text || chatRes.reply_text,
-            chatRes.detected_language || detectedLang,
-            chatRes.audio_base64,
-            currentRequestId
-          );
         } catch (err: any) {
           if (err?.name === 'AbortError' || abortController.signal.aborted || currentRequestId !== requestIdRef.current) {
             return;
@@ -490,7 +622,7 @@ export default function VoiceHomeScreen() {
           console.error('Error processing audio:', err);
           const errMsg = err instanceof Error ? err.message : 'Could not process your recording. Try again.';
           setAssistantReply(errMsg);
-          speakAssistant(errMsg, 'auto', null, currentRequestId);
+          speakAssistant(errMsg, 'auto', null, currentRequestId, finishDemoReply);
         } finally {
           if (currentRequestId === requestIdRef.current) {
             setIsProcessing(false);
@@ -499,6 +631,7 @@ export default function VoiceHomeScreen() {
       } else {
         if (currentRequestId === requestIdRef.current) {
           setIsProcessing(false);
+          finishDemoReply();
         }
       }
     } else {
@@ -511,6 +644,7 @@ export default function VoiceHomeScreen() {
       requestIdRef.current += 1;
       stopAllAudio();
       setIsProcessing(false);
+      setWaitingForDemoReply(false);
 
       if (!hasPermission) {
         const granted = await requestPermission();
@@ -651,6 +785,14 @@ export default function VoiceHomeScreen() {
       }
       setAssistantReply(chatRes.reply_text);
       setSuggestedProducts(chatRes.suggested_products);
+      const onCheckoutSpoken = presentCheckout(chatRes);
+      void speakAssistant(
+        chatRes.spoken_text || chatRes.reply_text,
+        chatRes.detected_language || 'auto',
+        chatRes.audio_base64,
+        currentRequestId,
+        onCheckoutSpoken
+      );
 
       // Refresh live cart state
       try {
@@ -683,15 +825,6 @@ export default function VoiceHomeScreen() {
       };
       setConversationTurnLogs((prev) => [newSimTurnLog, ...prev.slice(0, 19)]);
 
-      if (chatRes.order_guardrail_active || chatRes.action_type === 'order_confirmation_requested') {
-        setShowOrderSummary(true);
-      }
-      speakAssistant(
-        chatRes.spoken_text || chatRes.reply_text,
-        chatRes.detected_language || 'auto',
-        chatRes.audio_base64,
-        currentRequestId
-      );
     } catch (err: any) {
       if (err?.name === 'AbortError' || abortController.signal.aborted || currentRequestId !== requestIdRef.current) {
         return;
@@ -705,145 +838,73 @@ export default function VoiceHomeScreen() {
     }
   };
 
-  // Execution of real order placement after warning confirmation
-  const executeConfirmOrder = async (method: 'UPI' | 'COD') => {
-    stopAllAudio();
-    try {
-      setIsPlacingOrder(true);
-      const result = await VaakApi.checkoutOrder(true, method);
-      const emptyCart = await VaakApi.getCart(true);
-      setCart(emptyCart);
-      setShowOrderSummary(false);
-
-      if (!isLive) {
-        setAssistantReply(result.message);
-        return;
-      }
-
-      if (method === 'UPI' && result.payment_link) {
-        const confirmedMsg =
-          'Zepto UPI order created! Opening payment gateway for you to complete payment in Google Pay or PhonePe.';
-        setAssistantReply(confirmedMsg);
-        const reqId = ++requestIdRef.current;
-        speakAssistant(confirmedMsg, activeLanguageRef.current || 'auto', null, reqId);
-
-        Alert.alert(
-          '⚡ UPI Order Initiated!',
-          `Order Code: ${result.order_code || result.order_id || 'ZEP-UPI'}\n\n` +
-            `Amount: ₹${result.to_pay.toFixed(2)}\n\n` +
-            `Opening secure Juspay payment page to select Google Pay, PhonePe, Paytm, or UPI ID.\n\n` +
-            `Safe Note: Zero money is deducted until you authorize with your secret UPI PIN.`,
-          [
-            {
-              text: 'Open UPI Payment ↗',
-              onPress: async () => {
-                try {
-                  await openBrowserAsync(result.payment_link!, {
-                    presentationStyle: WebBrowserPresentationStyle.PAGE_SHEET,
-                    dismissButtonStyle: 'close',
-                  });
-                } catch (linkErr) {
-                  console.warn('Could not open payment link:', linkErr);
-                }
-              },
-            },
-            { text: 'Later', style: 'cancel' },
-          ]
-        );
-
-        // Attempt direct open on device
-        try {
-          await openBrowserAsync(result.payment_link, {
-            presentationStyle: WebBrowserPresentationStyle.PAGE_SHEET,
-            dismissButtonStyle: 'close',
-          });
-        } catch {
-          // Alert above provides fallback
-        }
-      } else {
-        const confirmedMsg =
-          result.message ||
-          'Order placed successfully on Zepto! Delivery partner is assigned and will arrive in 10 minutes.';
-        setAssistantReply(confirmedMsg);
-        const reqId = ++requestIdRef.current;
-        speakAssistant(confirmedMsg, activeLanguageRef.current || 'auto', null, reqId);
-
-        Alert.alert(
-          '⚡ Order Confirmed!',
-          `Order #${result.order_code || result.order_id || 'ZEP-CONFIRMED'}\n\n` +
-            `Delivering to: ${result.delivery_address || 'Home'}\n` +
-            `Total to Pay: ₹${result.to_pay.toFixed(2)} (Cash on Delivery)\n` +
-            `Estimated Arrival: ~${result.eta_minutes || 10} minutes.`
-        );
-      }
-    } catch (err: any) {
-      console.error('Failed to confirm order:', err);
-      Alert.alert(
-        'Order Placement Notice',
-        err.message || 'Failed to place order with Zepto. Please check items and try again.'
-      );
-    } finally {
-      setIsPlacingOrder(false);
-    }
-  };
-
-  // Explicit order placement confirmation with mandatory warning popup
-  const handleConfirmOrder = () => {
-    if (cart.items.length === 0) {
-      Alert.alert('Cart is empty', 'Add some grocery items using voice or search first.');
-      return;
-    }
-
-    if (!isLive) {
-      void executeConfirmOrder('COD');
-      return;
-    }
-
-    if (paymentMethod === 'UPI') {
-      Alert.alert(
-        '⚠️ WARNING: Initiating Real Order',
-        `You are about to initiate a REAL order for ${cart.total_items} items totaling ₹${cart.subtotal.toFixed(
-          2
-        )} with Zepto.\n\n` +
-          `• Payment Mode: UPI (Google Pay, PhonePe, Paytm)\n` +
-          `• Safe Guarantee: Zero money is deducted until you enter your secret UPI PIN in your UPI app.\n` +
-          `• Redirects to secure UPI payment page.\n\n` +
-          `Proceed to UPI payment?`,
-        [
-          { text: 'Cancel', style: 'cancel' },
-          {
-            text: 'Yes, Proceed to UPI Payment →',
-            onPress: () => executeConfirmOrder('UPI'),
-          },
-        ]
-      );
-    } else {
-      Alert.alert(
-        '⚠️ WARNING: Placing Real Order Immediately',
-        `You are about to IMMEDIATELY place an active real order for ${cart.total_items} items totaling ₹${cart.subtotal.toFixed(
-          2
-        )} with Zepto.\n\n` +
-          `• Payment Mode: Cash on Delivery (COD)\n` +
-          `• A delivery partner will be dispatched to your address immediately (~10 mins).\n\n` +
-          `Are you sure you want to place this order now?`,
-        [
-          { text: 'Cancel', style: 'cancel' },
-          {
-            text: 'Yes, Place Real Order (COD)',
-            style: 'destructive',
-            onPress: () => executeConfirmOrder('COD'),
-          },
-        ]
-      );
-    }
-  };
-
   const formatDuration = (ms: number) => {
     const totalSecs = Math.floor(ms / 1000);
     const mins = Math.floor(totalSecs / 60);
     const secs = totalSecs % 60;
     return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
   };
+
+  const microphone = (
+    <View style={styles.micWithCue}>
+      <View style={styles.micControl}>
+        <Animated.View
+          style={[
+            styles.micRing,
+            isRecording && styles.micRingActive,
+            { transform: [{ scale: pulseAnim }] },
+          ]}
+        />
+        <TouchableOpacity
+          style={[styles.micButton, isRecording && styles.micButtonActive]}
+          onPress={handleMicPress}
+          activeOpacity={0.8}
+          accessibilityRole="button"
+          accessibilityLabel={isRecording ? 'Stop recording' : 'Microphone'}
+          accessibilityState={{ busy: isProcessing }}
+          disabled={!shopReady || isProcessing}
+        >
+          {isProcessing ? (
+            <ActivityIndicator color="#FFFFFF" size="large" />
+          ) : (
+            <Text style={styles.micIconText}>{isRecording ? '⏹' : '🎙'}</Text>
+          )}
+        </TouchableOpacity>
+      </View>
+        {!!demoPhrase && !isRecording && !waitingForDemoReply && <Text style={styles.demoCue}>Say “{demoPhrase}”</Text>}
+    </View>
+  );
+
+  const orderToast = !!orderNotice && (
+    <View pointerEvents="none" style={styles.orderToast}>
+      <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.orderToastText}>
+        {orderNotice}
+      </Text>
+    </View>
+  );
+
+  const paymentButton = !!paymentLink && (
+    <TouchableOpacity accessibilityRole="link" onPress={() => void openPaymentPage(paymentLink)}>
+      <Text style={styles.paymentLink}>Open Zepto payment page</Text>
+    </TouchableOpacity>
+  );
+
+  if (!developerMode) {
+    return (
+      <SafeAreaView style={styles.container}>
+        <View style={styles.minimalVoice}>
+          {microphone}
+          {!!assistantReply && (
+            <ScrollView style={styles.caption}>
+              <Text accessibilityLiveRegion="polite" style={styles.captionText}>{assistantReply}</Text>
+              {paymentButton}
+            </ScrollView>
+          )}
+        </View>
+        {orderToast}
+      </SafeAreaView>
+    );
+  }
 
   return (
     <SafeAreaView style={styles.container}>
@@ -887,14 +948,22 @@ export default function VoiceHomeScreen() {
               onPress={() => {
                 const nextState = !isVoiceFeedbackEnabled;
                 setIsVoiceFeedbackEnabled(nextState);
-                if (!nextState) stopAllAudio();
+                if (!nextState) {
+                  stopAllAudio();
+                  setWaitingForDemoReply(false);
+                }
               }}
               style={styles.voiceToggle}
             >
               <Text style={styles.voiceToggleText}>{isVoiceFeedbackEnabled ? '🔊 Voice On' : '🔇 Muted'}</Text>
             </TouchableOpacity>
 
-            <TouchableOpacity onPress={checkBackend} style={styles.statusPill}>
+            <TouchableOpacity
+              onPress={() => {
+                setBackendStatus('checking');
+                checkBackend();
+              }}
+              style={styles.statusPill}>
               <View
                 style={[
                   styles.statusDot,
@@ -1004,7 +1073,7 @@ export default function VoiceHomeScreen() {
             <Text style={styles.assistantBadge}>AI ASSISTANT</Text>
             {isVoiceFeedbackEnabled && <Text style={styles.speakingIndicator}>🔊 Speaks answers</Text>}
           </View>
-          <Text style={styles.assistantText}>{assistantReply}</Text>
+          <Text style={styles.assistantText}>{assistantReply || 'Namaste! What groceries would you like to order today? You can speak in Hindi, English, or any of 11 Indian languages.'}</Text>
           {transcript !== '' && (
             <View style={styles.transcriptBox}>
               <Text style={styles.transcriptLabel}>You said:</Text>
@@ -1093,25 +1162,7 @@ export default function VoiceHomeScreen() {
 
         {/* Central Voice HUD */}
         <View style={styles.voiceSection}>
-          <Animated.View
-            style={[
-              styles.micRing,
-              isRecording && styles.micRingActive,
-              { transform: [{ scale: pulseAnim }] },
-            ]}
-          />
-          <TouchableOpacity
-            style={[styles.micButton, isRecording && styles.micButtonActive]}
-            onPress={handleMicPress}
-            activeOpacity={0.8}
-            disabled={isProcessing}
-          >
-            {isProcessing ? (
-              <ActivityIndicator color="#FFFFFF" size="large" />
-            ) : (
-              <Text style={styles.micIconText}>{isRecording ? '⏹' : '🎙'}</Text>
-            )}
-          </TouchableOpacity>
+          {microphone}
 
           <Text style={styles.micStatusTitle}>
             {isRecording
@@ -1171,7 +1222,7 @@ export default function VoiceHomeScreen() {
           <Text style={styles.voiceGuideItem}>• <Text style={styles.voiceGuideBold}>Find:</Text> "I need two litres of milk" / "Amul calci milk chahiye"</Text>
           <Text style={styles.voiceGuideItem}>• <Text style={styles.voiceGuideBold}>Add:</Text> "Add it to my cart" / "Haan cart me daal do"</Text>
           <Text style={styles.voiceGuideItem}>• <Text style={styles.voiceGuideBold}>Review:</Text> "What is in my cart?" / "Cart dekho"</Text>
-          <Text style={styles.voiceGuideItem}>• <Text style={styles.voiceGuideBold}>Order:</Text> "Place order" to inspect & confirm</Text>
+          <Text style={styles.voiceGuideItem}>• <Text style={styles.voiceGuideBold}>Order:</Text> "Place order" to check out</Text>
         </View>
 
         {/* Visual Inspection of Matching Products */}
@@ -1194,121 +1245,8 @@ export default function VoiceHomeScreen() {
           </View>
         )}
 
-        {/* Order Summary & Confirmation Screen (Triggered via voice "Place order") */}
-        {showOrderSummary && (
-          <View style={styles.orderSummaryCard}>
-            <View style={styles.summaryHeader}>
-              <Text style={styles.summaryTitle}>⚡ Zepto Order Summary</Text>
-              <TouchableOpacity onPress={() => setShowOrderSummary(false)}>
-                <Text style={styles.summaryDismiss}>✕ Close</Text>
-              </TouchableOpacity>
-            </View>
-
-            {isLive && (
-              <View style={styles.summaryAddress}>
-                <Text style={styles.summaryAddressLabel}>Delivery to:</Text>
-                <Text style={styles.summaryAddressText}>📍 Saved Address (Home) • 10 Mins Delivery</Text>
-              </View>
-
-            )}
-
-            <View style={styles.summaryDivider} />
-
-            {cart.items.map((item) => (
-              <View key={item.id} style={styles.summaryRow}>
-                <Text style={styles.summaryItemName}>
-                  {item.quantity}x {item.name}
-                </Text>
-                <Text style={styles.summaryItemPrice}>₹{item.total_price.toFixed(2)}</Text>
-              </View>
-            ))}
-
-            <View style={styles.summaryDivider} />
-
-            <View style={styles.summaryTotalRow}>
-              <Text style={styles.summaryTotalLabel}>Grand Total</Text>
-              <Text style={styles.summaryTotalValue}>₹{cart.subtotal.toFixed(2)}</Text>
-            </View>
-
-            {/* Payment Method Selector in Order Summary Modal */}
-            {isLive && (
-              <View style={styles.modalPaymentCard}>
-                <Text style={styles.modalPaymentTitle}>Payment Method</Text>
-                <View style={styles.modalPaymentOptions}>
-                  <TouchableOpacity
-                    style={[
-                      styles.modalPaymentOption,
-                      paymentMethod === 'UPI' && styles.modalPaymentSelected,
-                    ]}
-                    onPress={() => setPaymentMethod('UPI')}
-                  >
-                    <Text style={styles.modalPaymentIcon}>⚡</Text>
-                    <View style={{ flex: 1 }}>
-                      <Text
-                        style={[
-                          styles.modalPaymentLabel,
-                          paymentMethod === 'UPI' && styles.modalPaymentLabelSelected,
-                        ]}
-                      >
-                        UPI / Online (Juspay)
-                      </Text>
-                      <Text style={styles.modalPaymentSub}>Google Pay, PhonePe, Paytm, BHIM</Text>
-                    </View>
-                    {paymentMethod === 'UPI' && <Text style={styles.modalPaymentCheck}>✓</Text>}
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    style={[
-                      styles.modalPaymentOption,
-                      paymentMethod === 'COD' && styles.modalPaymentSelected,
-                    ]}
-                    onPress={() => setPaymentMethod('COD')}
-                  >
-                    <Text style={styles.modalPaymentIcon}>💵</Text>
-                    <View style={{ flex: 1 }}>
-                      <Text
-                        style={[
-                          styles.modalPaymentLabel,
-                          paymentMethod === 'COD' && styles.modalPaymentLabelSelected,
-                        ]}
-                      >
-                        Cash on Delivery (COD)
-                      </Text>
-                      <Text style={styles.modalPaymentSub}>Pay cash to delivery partner</Text>
-                    </View>
-                    {paymentMethod === 'COD' && <Text style={styles.modalPaymentCheck}>✓</Text>}
-                  </TouchableOpacity>
-                </View>
-              </View>
-
-            )}
-
-            <TouchableOpacity
-              style={[
-                styles.confirmButton,
-                paymentMethod === 'UPI' ? styles.confirmButtonUpi : styles.confirmButtonCod,
-              ]}
-              onPress={handleConfirmOrder}
-              disabled={isPlacingOrder}
-            >
-              {isPlacingOrder ? (
-                <ActivityIndicator color="#FFFFFF" />
-              ) : (
-                <Text style={styles.confirmButtonText}>
-                  {!isLive ? 'Place Simulated Order' : paymentMethod === 'UPI'
-                    ? '⚡ Confirm & Pay with UPI (Juspay)'
-                    : '💵 Confirm & Place Order (COD)'}
-                </Text>
-              )}
-            </TouchableOpacity>
-            {isLive && (
-              <Text style={styles.confirmNotice}>Orders require explicit confirmation.</Text>
-            )}
-          </View>
-        )}
-
-        {/* Persistent Floating Cart Summary */}
-        {cart.total_items > 0 && !showOrderSummary && (
+        {paymentButton}
+        {cart.total_items > 0 && (
           <View style={styles.cartBar}>
             <View>
               <Text style={styles.cartBarCount}>
@@ -1316,21 +1254,12 @@ export default function VoiceHomeScreen() {
               </Text>
               <Text style={styles.cartBarSubtotal}>Total: ₹{cart.subtotal.toFixed(2)}</Text>
             </View>
-            <TouchableOpacity
-              style={styles.checkoutVoiceButton}
-              onPress={() => {
-                setShowOrderSummary(true);
-                const msg = `Order summary ready with ${cart.total_items} items totaling ₹${cart.subtotal.toFixed(0)}. Tap Confirm to place.`;
-                setAssistantReply(msg);
-                const reqId = ++requestIdRef.current;
-                speakAssistant(msg, activeLanguageRef.current || 'auto', null, reqId);
-              }}
-            >
-              <Text style={styles.checkoutVoiceButtonText}>Review & Place →</Text>
-            </TouchableOpacity>
+            <Text style={styles.orderHint}>Say “Place order” to check out</Text>
           </View>
         )}
       </ScrollView>
+
+      {orderToast}
 
       {/* Full Zepto MCP Tool Activity History Modal */}
       {showActivityModal && (
@@ -1672,6 +1601,54 @@ const styles = StyleSheet.create({
     color: '#A5B4FC',
     fontStyle: 'italic',
   },
+  minimalVoice: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  micWithCue: { alignItems: 'center', width: '100%' },
+  demoCue: {
+    position: 'absolute',
+    left: '50%',
+    marginLeft: 64,
+    top: 10,
+    maxWidth: '27%',
+    color: '#CBD5E1',
+    fontSize: 13,
+    lineHeight: 17,
+  },
+  orderToast: {
+    position: 'absolute',
+    top: 8,
+    alignSelf: 'center',
+    zIndex: 5,
+    borderRadius: 12,
+    backgroundColor: '#166534',
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+  },
+  orderToastText: { color: '#FFFFFF', fontWeight: '700', textAlign: 'center' },
+  paymentLink: { color: '#A5B4FC', textAlign: 'center', paddingVertical: 8, textDecorationLine: 'underline' },
+  orderHint: { color: '#CBD5E1', flexShrink: 1, fontSize: 13 },
+  micControl: {
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  caption: {
+    position: 'absolute',
+    top: '50%',
+    marginTop: 72,
+    width: '100%',
+    maxWidth: 600,
+    maxHeight: '36%',
+    paddingHorizontal: 24,
+  },
+  captionText: {
+    color: '#E2E8F0',
+    fontSize: 16,
+    lineHeight: 23,
+    textAlign: 'center',
+  },
   voiceSection: {
     alignItems: 'center',
     justifyContent: 'center',
@@ -1838,154 +1815,6 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '700',
   },
-  orderSummaryCard: {
-    backgroundColor: '#1E293B',
-    borderRadius: 16,
-    padding: 18,
-    marginTop: 16,
-    borderWidth: 1.5,
-    borderColor: '#6366F1',
-  },
-  summaryHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-  },
-  summaryTitle: {
-    fontSize: 16,
-    fontWeight: '800',
-    color: '#F8FAFC',
-  },
-  summaryDismiss: {
-    fontSize: 12,
-    color: '#94A3B8',
-    fontWeight: '600',
-  },
-  summaryAddress: {
-    marginTop: 10,
-  },
-  summaryAddressLabel: {
-    fontSize: 11,
-    color: '#64748B',
-  },
-  summaryAddressText: {
-    fontSize: 13,
-    color: '#CBD5E1',
-    fontWeight: '600',
-    marginTop: 2,
-  },
-  summaryDivider: {
-    height: 1,
-    backgroundColor: '#334155',
-    marginVertical: 12,
-  },
-  summaryRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginBottom: 8,
-  },
-  summaryItemName: {
-    fontSize: 13,
-    color: '#E2E8F0',
-  },
-  summaryItemPrice: {
-    fontSize: 13,
-    fontWeight: '600',
-    color: '#F1F5F9',
-  },
-  summaryTotalRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 16,
-  },
-  summaryTotalLabel: {
-    fontSize: 15,
-    fontWeight: '700',
-    color: '#FFFFFF',
-  },
-  summaryTotalValue: {
-    fontSize: 18,
-    fontWeight: '800',
-    color: '#10B981',
-  },
-  confirmButton: {
-    paddingVertical: 14,
-    borderRadius: 10,
-    alignItems: 'center',
-  },
-  confirmButtonUpi: {
-    backgroundColor: '#6366F1',
-  },
-  confirmButtonCod: {
-    backgroundColor: '#10B981',
-  },
-  confirmButtonText: {
-    color: '#FFFFFF',
-    fontSize: 14,
-    fontWeight: '800',
-    letterSpacing: 0.3,
-  },
-  modalPaymentCard: {
-    backgroundColor: '#0F172A',
-    borderRadius: 10,
-    padding: 12,
-    marginBottom: 14,
-    borderWidth: 1,
-    borderColor: '#334155',
-  },
-  modalPaymentTitle: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#94A3B8',
-    marginBottom: 8,
-    textTransform: 'uppercase',
-  },
-  modalPaymentOptions: {
-    gap: 8,
-  },
-  modalPaymentOption: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#1E293B',
-    borderRadius: 8,
-    padding: 10,
-    borderWidth: 1.5,
-    borderColor: '#334155',
-  },
-  modalPaymentSelected: {
-    borderColor: '#6366F1',
-    backgroundColor: 'rgba(99, 102, 241, 0.15)',
-  },
-  modalPaymentIcon: {
-    fontSize: 18,
-    marginRight: 10,
-  },
-  modalPaymentLabel: {
-    fontSize: 13,
-    fontWeight: '700',
-    color: '#E2E8F0',
-  },
-  modalPaymentLabelSelected: {
-    color: '#A5B4FC',
-  },
-  modalPaymentSub: {
-    fontSize: 10,
-    color: '#94A3B8',
-    marginTop: 1,
-  },
-  modalPaymentCheck: {
-    fontSize: 14,
-    fontWeight: '800',
-    color: '#6366F1',
-    marginLeft: 6,
-  },
-  confirmNotice: {
-    fontSize: 11,
-    color: '#94A3B8',
-    textAlign: 'center',
-    marginTop: 8,
-  },
   cartBar: {
     backgroundColor: '#1E1B4B',
     borderRadius: 14,
@@ -2007,17 +1836,6 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontWeight: '800',
     marginTop: 2,
-  },
-  checkoutVoiceButton: {
-    backgroundColor: '#6366F1',
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    borderRadius: 8,
-  },
-  checkoutVoiceButtonText: {
-    color: '#FFFFFF',
-    fontSize: 13,
-    fontWeight: '700',
   },
 
   // MCP Activity Card & Logs Styles

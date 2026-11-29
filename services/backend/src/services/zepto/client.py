@@ -671,24 +671,18 @@ class ZeptoMCPClient:
         orig_args = dict(arguments or {})
         args = dict(orig_args)
 
-        # Temporary safety guardrail: prevent automated/agent execution from confirming/placing a live COD order
-        # COD immediately dispatches a real rider with cash payment, so it strictly requires a physical visual tap.
-        # Online payment (UPI) only generates a Juspay payment session with 2FA UPI PIN,
-        # so verbal AI confirmation is safe.
-        is_cod_confirmation = orig_name in (
-            "confirm_order_cod",
-            "create_order_confirmed",
-        ) or (orig_name == "create_order" and _is_truthy(orig_args.get("confirmOrder", False)))
-
-        guardrail_applied = False
-        if (self.order_confirmation_guardrail_enabled and enforce_guardrail) and is_cod_confirmation:
-            guardrail_applied = True
-            logger.warning(
-                f"ZeptoMCPClient Safety Guardrail: Intercepted live COD order confirmation attempt on '{orig_name}' "
-                f"(confirmOrder={orig_args.get('confirmOrder')}). Forcing preview mode (confirmOrder=False) "
-                "to completely prevent unintended real-world charges."
-            )
+        target_name, target_args = self._resolve_tool_mapping(name, args)
+        live_request = self.is_authenticated or (force_upstream and not visitor_id.get())
+        is_cod_confirmation = target_name == "create_order" and target_args.get("confirmOrder")
+        is_online_confirmation = target_name == "create_online_payment_order" and target_args.get("confirmOrder")
+        block_cod = is_cod_confirmation and (live_request or (self.order_confirmation_guardrail_enabled and enforce_guardrail))
+        block_online = live_request and is_online_confirmation and enforce_guardrail
+        guardrail_applied = bool(block_cod or block_online)
+        if guardrail_applied:
             args["confirmOrder"] = False
+            target_args["confirmOrder"] = False
+        if live_request and is_online_confirmation:
+            target_args["useZeptoCash"] = False
 
         payload = {
             "jsonrpc": "2.0",
@@ -714,8 +708,7 @@ class ZeptoMCPClient:
             return res
 
         # Execute upstream request if authenticated or forced by tester
-        if self.is_authenticated or (force_upstream and not visitor_id.get()):
-            target_name, target_args = self._resolve_tool_mapping(name, args)
+        if live_request:
             upstream_payload = {
                 "jsonrpc": "2.0",
                 "id": payload["id"],
@@ -757,7 +750,11 @@ class ZeptoMCPClient:
 
                     # 3. Check for session expiry error and auto-recover once
                     err_text = str(parsed_body.get("error", ""))
-                    if (resp.status_code in (400, 404) or "Mcp-Session-Id" in err_text) and self.is_authenticated:
+                    if (
+                        self.is_authenticated
+                        and not (target_name == "create_online_payment_order" and target_args.get("confirmOrder"))
+                        and (resp.status_code in (400, 404) or "Mcp-Session-Id" in err_text)
+                    ):
                         logger.info("Mcp-Session-Id expired or missing. Re-initializing session and retrying...")
                         self.session_id = None
                         session_id = await self._ensure_session(http_client)

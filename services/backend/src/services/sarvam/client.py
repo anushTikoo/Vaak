@@ -99,6 +99,13 @@ def _synthesize_offline(text: str, language: str) -> str:
         return ""
 
 
+DEMO_VOICE_PHRASES = (
+    "I need two litres of milk and six eggs",
+    "Yes, add them to my cart",
+    "Place order",
+)
+
+
 class SarvamClient:
     """Client for Sarvam AI Speech & Language APIs."""
 
@@ -127,19 +134,13 @@ class SarvamClient:
 
     async def transcribe_audio(self, audio_bytes: bytes, language: str = "auto") -> dict:
         if not self.is_configured:
-            # Simulate natural conversational dialogue progression across consecutive recordings
-            dev_dialogue_turns = [
-                "I need two litres of milk and six eggs",
-                "Yes, add them to my cart",
-                "Place order",
-            ]
             identifier = visitor_id.get()
             if identifier:
                 turn = next_mock_voice_turn(identifier)
             else:
                 turn = self._dev_turn_index
                 self._dev_turn_index += 1
-            chosen_transcript = dev_dialogue_turns[turn % len(dev_dialogue_turns)]
+            chosen_transcript = DEMO_VOICE_PHRASES[turn % len(DEMO_VOICE_PHRASES)]
 
             logger.info(
                 f"SarvamClient (Dev Mode): Simulated Turn {turn + 1} -> '{chosen_transcript}' "
@@ -150,6 +151,7 @@ class SarvamClient:
                 "detected_language": "en-IN",
                 "confidence": 0.95,
                 "is_stub": True,
+                "next_demo_phrase": DEMO_VOICE_PHRASES[(turn + 1) % len(DEMO_VOICE_PHRASES)],
             }
 
         # Pre-validate audio duration to completely prevent empty/zero-duration billing from Sarvam
@@ -492,22 +494,7 @@ class SarvamClient:
         # If previous message was a tool execution result (turn 2)
         if role == "tool":
             tool_name = str(last_msg.get("name", ""))
-            order_confirm_tools = (
-                "create_order",
-                "confirm_order_cod",
-                "create_online_payment_order",
-                "confirm_online_payment_order",
-            )
-            if tool_name in order_confirm_tools:
-                turn2_reply = (
-                    "जी, आपका ऑर्डर सारांश स्क्रीन पर तैयार है। कृपया विवरण देख लें और फ़ोन पर कन्फर्म दबा दें।"
-                    if is_hindi_convo
-                    else (
-                        "Ji, I have prepared your order summary on the screen for your review. "
-                        "For your safety, please check the bill and tap Confirm on your phone when you are ready."
-                    )
-                )
-            elif tool_name in ("view_cart", "get_cart"):
+            if tool_name in ("view_cart", "get_cart"):
                 turn2_reply = (
                     "जी, आपके कार्ट में मौजूद सामान स्क्रीन पर दिख रहा है।"
                     if is_hindi_convo
@@ -516,6 +503,11 @@ class SarvamClient:
                         "You can review them on screen whenever you are ready."
                     )
                 )
+            elif tool_name == "update_cart" and any(
+                message.get("role") == "user" and message.get("content") == DEMO_VOICE_PHRASES[1]
+                for message in messages
+            ):
+                turn2_reply = "I added the milk and eggs to your cart. Should I place your order?"
             elif tool_name in ("update_cart", "add_to_cart", "remove_from_cart"):
                 turn2_reply = (
                     "जी, मैंने आपके कार्ट में सामान जोड़ दिया है। क्या आपको कुछ और चाहिए, जी?"
@@ -557,9 +549,11 @@ class SarvamClient:
                 ],
             }
 
-        # Order placement intent -> Safety guardrail preview
+        # Recognize explicit commands in the offline demo.
         order_keywords = (
             "place order",
+            "place my order",
+            "place the order",
             "checkout",
             "order now",
             "confirm order",
@@ -572,7 +566,8 @@ class SarvamClient:
             "ऑर्डर करो",
             "खरीद लो",
         )
-        is_order_intent = any(w in content for w in order_keywords)
+        order_command = content.rstrip(" .!।").removeprefix("please ")
+        is_order_intent = order_command in order_keywords
         if is_order_intent:
             return {
                 "id": "mock_105b_completion",
@@ -590,8 +585,8 @@ class SarvamClient:
                                     "id": "mock_call_order",
                                     "type": "function",
                                     "function": {
-                                        "name": "create_order",
-                                        "arguments": json.dumps({"confirmOrder": False, "riderTip": 0}),
+                                        "name": "checkout_order",
+                                        "arguments": "{}",
                                     },
                                 }
                             ],
@@ -711,8 +706,11 @@ class SarvamClient:
             and not is_address_intent
             and not is_track_intent
         )
-        if is_add_intent and content.strip() == "add two packets of nandini milk and brown bread":
-            items = (("z_milk_toned_1l", 2), ("z_bread_brown_400g", 1))
+        scripted_additions = {
+            "add two packets of nandini milk and brown bread": (("z_milk_toned_1l", 2), ("z_bread_brown_400g", 1)),
+            DEMO_VOICE_PHRASES[1].lower(): (("z_milk_toned_1l", 2), ("z_eggs_6pk", 1)),
+        }
+        if is_add_intent and (items := scripted_additions.get(content.strip())):
             return {"choices": [{"message": {"tool_calls": [
                 {
                     "id": f"mock_add_{product_id}",

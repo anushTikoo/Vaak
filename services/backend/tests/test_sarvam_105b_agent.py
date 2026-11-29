@@ -338,17 +338,6 @@ async def test_zepto_client_call_tool_guardrail_handles_string_false():
 
 def test_mock_chat_completion_turn2_produces_elder_friendly_responses():
     """Verify SarvamClient mock turn 2 responses are customized and respectful for each tool type."""
-    # 1. Order preview
-    res_order = sarvam_client._generate_mock_chat_completion(
-        [
-            {"role": "user", "content": "place order"},
-            {"role": "tool", "name": "create_order", "content": "{}"},
-        ]
-    )
-    order_text = res_order["choices"][0]["message"]["content"]
-    assert "order summary" in order_text.lower()
-    assert "ji" in order_text.lower()
-
     # 2. View cart
     res_cart = sarvam_client._generate_mock_chat_completion(
         [
@@ -434,9 +423,10 @@ def test_system_prompt_contains_all_core_instructions():
     assert "STRICT CONCISENESS" in prompt
     assert "1-2 short sentences maximum" in prompt.lower()
     assert "SPOKEN RESPONSE FORMATTING" in prompt
-    assert "SAFETY GUARDRAIL - ORDER CONFIRMATION" in prompt
+    assert "VOICE CHECKOUT" in prompt
     assert "markdown tables" in prompt.lower()
-    assert "confirmorder=false" in prompt.lower()
+    assert "Use `view_cart` to review" in prompt
+    assert "cash on delivery is disabled" in prompt.lower()
 
 
 @pytest.mark.asyncio
@@ -1129,7 +1119,7 @@ def test_mock_chat_completion_distinguishes_cart_add_address_and_delivery():
     tc_track = res_track["choices"][0]["message"]["tool_calls"][0]
     assert tc_track["function"]["name"] == "list_order_history"
 
-    # 3. 'order kardo' must call create_order, NOT update_cart
+    # 3. 'order kardo' must call checkout_order, NOT update_cart
     res_order = sarvam_client._generate_mock_chat_completion(
         [
             sys_msg,
@@ -1137,7 +1127,7 @@ def test_mock_chat_completion_distinguishes_cart_add_address_and_delivery():
         ]
     )
     tc_order = res_order["choices"][0]["message"]["tool_calls"][0]
-    assert tc_order["function"]["name"] == "create_order"
+    assert tc_order["function"]["name"] == "checkout_order"
 
     # 4. Devanagari 'हाँ डाल दो' must call update_cart for amul_calci_1
     res_hindi_add = sarvam_client._generate_mock_chat_completion(

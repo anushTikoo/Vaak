@@ -7,7 +7,7 @@
 ## 1. Product Philosophy
 
 - **Voice-First, Never Voice-Only**: Speech drives natural conversational discovery and cart building, while a visual interface allows users to inspect items, adjust quantities, review itemized prices, and make informed choices.
-- **Explicit Confirmation**: No order is placed or purchase initiated without the user's explicit, visual confirmation.
+- **Voice Checkout**: Say “Place order” to check out. Connected Zepto orders require payment on Zepto’s UPI page. Cash on delivery is disabled. Demo orders skip payment and delivery.
 - **Deterministic Business Logic**: The LLM extracts intents and suggests actions; the backend strictly computes prices, checks stock, and maintains authoritative cart state.
 - **Multilingual Support**: Supports Indian English, Hindi, and regional Indic languages powered by Sarvam AI.
 
@@ -62,7 +62,7 @@ docker compose up --build
 
 Open [Vaak on port 3000](http://localhost:3000). The frontend and backend use that same port. You can check the backend at [the API health endpoint](http://localhost:3000/api/v1/health).
 
-With no `.env` file or credentials, the Voice screen opens in demo mode. Click **Simulate Order**, then open **Cart** to see the sample milk and bread. You can also record a short message to try the scripted microphone demo. With **Voice On**, the Docker backend reads English demo replies aloud using Piper's female US English voice. It falls back to eSpeak NG for other languages. The first Docker build downloads the 114 MB voice model. To try demo mode with a saved key, run `SARVAM_API_KEY= docker compose up --build`. Demo checkout does not charge you or create a delivery. [Piper voice model](https://huggingface.co/rhasspy/piper-voices/blob/v1.0.0/en/en_US/ljspeech/high/MODEL_CARD)
+With no `.env` file or credentials, the Voice screen opens in demo mode. Follow the prompts next to the microphone to add sample groceries and place a simulated order. Turn on **Developer Mode** to see the last simulated order in **Cart**. With **Voice On**, the Docker backend reads English demo replies aloud using Piper's female US English voice. It falls back to eSpeak NG for other languages. The first Docker build downloads the 114 MB voice model. To try demo mode with a saved key, run `SARVAM_API_KEY= docker compose up --build`. Demo checkout does not charge you or create a delivery. [Piper voice model](https://huggingface.co/rhasspy/piper-voices/blob/v1.0.0/en/en_US/ljspeech/high/MODEL_CARD)
 
 To use real Sarvam voice and AI, copy `services/backend/.env.example` to `services/backend/.env`, fill in `SARVAM_API_KEY`, and run `docker compose up --build` from the repository root. Compose loads the optional backend file when it starts the container. Vaak opens the shop selection page before the Voice screen:
 

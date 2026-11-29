@@ -47,6 +47,7 @@ export interface ShopStatus {
   shop: 'demo' | 'live' | null;
   zepto_available: boolean;
   zepto_connected: boolean;
+  next_demo_phrase?: string;
 }
 
 const visitorHeader = 'X-Vaak-Visitor';
@@ -101,6 +102,7 @@ export interface ChatResponse {
   detected_language?: string;
   audio_base64?: string | null;
   order_guardrail_active?: boolean;
+  demo_order?: CheckoutResponse | null;
   tools_invoked?: string[];
   tool_logs?: ToolExecutionLog[];
   payment_link?: string | null;
@@ -218,6 +220,7 @@ export interface TranscribeResponse {
   transcript: string;
   detected_language?: string | null;
   confidence: number;
+  next_demo_phrase?: string | null;
 }
 
 // Safe AbortError creator that avoids Hermes/React Native ReferenceError with Web DOMException
@@ -475,6 +478,14 @@ export class VaakApi {
       throw new Error(`Failed to fetch cart: ${response.statusText}`);
     }
     return await response.json();
+  }
+
+  static async isCheckoutPaid(orderId: string): Promise<boolean> {
+    const response = await backendFetch(
+      `${API_BASE_URL}/api/v1/cart/checkout/${encodeURIComponent(orderId)}/status`
+    );
+    if (!response.ok) throw await responseError(response, 'Could not check Zepto payment status.');
+    return (await response.json()).paid === true;
   }
 
   static async checkoutOrder(

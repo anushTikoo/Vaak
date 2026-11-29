@@ -5,13 +5,14 @@ import { Colors } from '@/constants/theme';
 
 import { useShop } from './shop-context';
 
-export default function AppTabs() {
+export default function AppTabs({ developerMode }: { developerMode: boolean }) {
   const shop = useShop();
   const scheme = useColorScheme();
   const colors = Colors[scheme === 'dark' ? 'dark' : 'light'];
 
   return (
     <NativeTabs
+      hidden={!developerMode}
       backgroundColor={colors.background}
       indicatorColor={colors.backgroundElement}
       labelStyle={{ selected: { color: colors.text } }}>

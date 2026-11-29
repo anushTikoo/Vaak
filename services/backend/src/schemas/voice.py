@@ -19,6 +19,7 @@ class TranscribeResponse(BaseModel):
     transcript: str
     detected_language: str | None = None
     confidence: float = 0.0
+    next_demo_phrase: str | None = None
 
 
 class TTSRequest(BaseModel):

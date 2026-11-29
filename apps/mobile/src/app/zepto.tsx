@@ -43,7 +43,9 @@ export default function ZeptoMcpScreen() {
         VaakApi.getZeptoAuthStatus().catch(() => ({ is_authenticated: false, endpoint: 'https://mcp.zepto.co.in/mcp' })),
       ]);
 
-      setTools(toolsRes.tools);
+      setTools(toolsRes.tools.filter((tool) => ![
+        'create_order', 'confirm_order_cod', 'create_online_payment_order', 'confirm_online_payment_order',
+      ].includes(tool.name)));
       setAuthStatus(authRes);
 
       // Prepopulate input json strings with default test inputs
@@ -346,23 +348,10 @@ export default function ZeptoMcpScreen() {
                 />
               </View>
 
-              {/* LIVE PURCHASE WARNING NOTICE */}
-              {(tool.name === 'confirm_order_cod' || tool.name === 'confirm_online_payment_order') && (
-                <View style={styles.liveOrderNotice}>
-                  <Text style={styles.liveOrderNoticeText}>
-                    {tool.name === 'confirm_order_cod'
-                      ? '⚠️ LIVE PURCHASE (COD): Executing this will place a real Cash on Delivery order with instant Zepto delivery to your Dadar address!'
-                      : '⚠️ LIVE PURCHASE (UPI): Executing this will finalize your order and generate a live UPI payment gateway link!'}
-                  </Text>
-                </View>
-              )}
-
               {/* EXECUTE BUTTON */}
               <TouchableOpacity
                 style={[
                   styles.executeButton,
-                  tool.name === 'confirm_order_cod' && styles.executeButtonConfirm,
-                  tool.name === 'confirm_online_payment_order' && styles.executeButtonUPI,
                   isExecuting && styles.executeButtonDisabled,
                 ]}
                 onPress={() => handleExecuteTool(tool.name)}
@@ -371,13 +360,7 @@ export default function ZeptoMcpScreen() {
                 {isExecuting ? (
                   <ActivityIndicator color="#FFFFFF" size="small" />
                 ) : (
-                  <Text style={styles.executeButtonText}>
-                    {tool.name === 'confirm_order_cod'
-                      ? '⚡ Place COD Order (confirmOrder: true)'
-                      : tool.name === 'confirm_online_payment_order'
-                      ? '💳 Generate UPI Payment Link (confirmOrder: true)'
-                      : '🚀 Execute Tool Call'}
-                  </Text>
+                  <Text style={styles.executeButtonText}>🚀 Execute Tool Call</Text>
                 )}
               </TouchableOpacity>
 
@@ -526,7 +509,7 @@ export default function ZeptoMcpScreen() {
             <View style={styles.stepTextWrap}>
               <Text style={styles.stepTitle}>Standard Model Context Protocol (MCP)</Text>
               <Text style={styles.stepDesc}>
-                All requests adhere strictly to the JSON-RPC 2.0 MCP standard (`tools/call`, `tools/list`). AI agents can safely inspect product availability, manage user baskets, and prepare checkout orders with transparent customer confirmation.
+                All requests adhere strictly to the JSON-RPC 2.0 MCP standard (`tools/call`, `tools/list`). AI agents can safely inspect product availability, manage user baskets, and review the information returned by each tool.
               </Text>
             </View>
           </View>
@@ -859,30 +842,6 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontSize: 13,
     fontWeight: '700',
-  },
-  executeButtonConfirm: {
-    backgroundColor: '#DC2626',
-    borderWidth: 1,
-    borderColor: '#EF4444',
-  },
-  executeButtonUPI: {
-    backgroundColor: '#0D9488',
-    borderWidth: 1,
-    borderColor: '#14B8A6',
-  },
-  liveOrderNotice: {
-    backgroundColor: 'rgba(239, 68, 68, 0.12)',
-    borderWidth: 1,
-    borderColor: 'rgba(239, 68, 68, 0.35)',
-    borderRadius: 8,
-    padding: 10,
-    marginBottom: 10,
-  },
-  liveOrderNoticeText: {
-    color: '#FCA5A5',
-    fontSize: 11,
-    fontWeight: '600',
-    lineHeight: 16,
   },
   paymentLinkButton: {
     backgroundColor: '#2563EB',

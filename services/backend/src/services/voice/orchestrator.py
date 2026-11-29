@@ -5,11 +5,14 @@ from typing import Any
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
-from src.api.routes.cart import invalidate_cart_cache
+from fastapi import HTTPException
+
+from src.api.routes.cart import checkout_cart, invalidate_cart_cache
 from src.core.config import settings
 from src.core.errors import VaakException
 from src.core.logging import logger
 from src.core.visitors import visitor_id, visitor_shop
+from src.schemas.cart import CheckoutRequest, CheckoutResponse
 from src.schemas.chat import ChatMessageResponse, ProductCard, ToolExecutionLog
 from src.services.sarvam.client import sarvam_client
 from src.services.zepto.client import current_zepto
@@ -34,7 +37,7 @@ CRITICAL INSTRUCTIONS & OPERATING RULES:
   * Adding, updating, or removing items (`update_cart`)
   * Viewing delivery addresses or serviceability (`list_saved_addresses`, `get_location_serviceability`)
   * Checking order history or status (`list_order_history`, `get_order_detail`)
-  * Previewing bill / checkout (`create_order` with confirmOrder=false)
+  * Placing an order at the user’s explicit request (`checkout_order`)
 
 2. REQUEST DISCIPLINE & RATE LIMITING:
 - Never make unnecessary or excessive tool calls in a single turn. Maximum 2 tool calls per turn.
@@ -68,20 +71,18 @@ CRITICAL INSTRUCTIONS & OPERATING RULES:
 - NEVER use markdown tables, asterisks, bullet dashes, emojis, headers (###), or code snippets.
 - Use plain, spoken-friendly phrasing (e.g., say "fifty-four rupees" or "₹54", "one litre packet").
 
-5. SAFETY GUARDRAIL - ORDER CONFIRMATION & CONVERSATIONAL UPI GUIDANCE:
-- COD Orders: Live order placement is strictly protected. You can ONLY preview bills
-  with `create_order(confirmOrder=false)`. If the user asks to place/confirm a COD order,
-  gently explain their order summary is on screen and they can review/confirm it manually.
-- UPI Orders (Conversational Two-Step Flow):
-  1. If the user asks to pay or order via UPI without naming their specific UPI app:
-     Ask which app they prefer: "Aap Google Pay use karte hain ya PhonePe, Paytm, BHIM?"
-     Do NOT call `create_online_payment_order(confirmOrder=true)` yet; wait for their app choice.
-  2. Once the user mentions or confirms their preferred UPI app (or if they specified it upfront,
-     e.g., "Google Pay se kardo"):
-     Call `create_online_payment_order(confirmOrder=true)` and verbally guide them clearly:
-     "Theek hai ji! Main payment screen khol rahi hoon. Screen par [App Name] par tap karke
-     apna payment complete karein."
-     (Always instruct them to tap their chosen UPI app on the payment sheet that opens on their screen).
+5. VOICE CHECKOUT:
+- An explicit instruction to place the order is approval to check out. Call `checkout_order`
+  in the same turn, even if the instruction is in an Indic language (for example, "ऑर्डर कर दो").
+- Use `view_cart` to review the basket or total. Never call `checkout_order` for a question about
+  checkout, an ambiguous request, a cancellation, or a request to only add items.
+- For the live shop, an instruction to place an order with cash on delivery still means call
+  `checkout_order` immediately for online payment. For example, “Cash on delivery se karo” and
+  “ऑर्डर कैश ऑन डिलीवरी से कर दो” must both call `checkout_order`. Do not review the cart, ask for
+  confirmation, or give a text-only reply first. Cash on delivery is disabled. Zepto’s payment page
+  lets the user choose a payment method and finish payment. If the user explicitly rules out online
+  payment or asks whether COD is available, explain the limitation without starting checkout.
+- For the demo shop, check out immediately when asked and describe delivery estimates as simulated.
 
 6. PRECISE PRODUCT SELECTION WHEN ADDING TO CART (NEVER BULK-ADD UNLESS REQUESTED):
 - When a user asks for a product and then says 'add it' or 'haan daal do', identify the specific product
@@ -93,6 +94,23 @@ CRITICAL INSTRUCTIONS & OPERATING RULES:
 
 # Maximum tool calls permitted per conversational turn to strictly avoid bombarding Zepto MCP
 MAX_TOOL_CALLS_PER_TURN = 2
+EXPLICIT_LIVE_CHECKOUT_PHRASES = {
+    "place order", "place my order", "place the order",
+    "cash on delivery se karo", "cash on delivery se kar do", "cod se karo", "cod se kar do",
+    "ऑर्डर कर दो", "ऑर्डर कैश ऑन डिलीवरी से कर दो", "कैश ऑन डिलीवरी से कर दो",
+}
+PROVIDER_CHECKOUT_TOOLS = {
+    "create_order", "confirm_order_cod", "create_order_confirmed", "place_order", "checkout",
+    "create_online_payment_order", "confirm_online_payment_order", "confirm_order_upi",
+}
+VOICE_CHECKOUT_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "checkout_order",
+        "description": "Check out now when the user explicitly asks to place an order. This is a final action.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
 
 
 def extract_product_cards(tool_name: str, tool_response: dict[str, Any]) -> list[ProductCard]:
@@ -324,7 +342,11 @@ class VoiceOrchestrator:
         state.session_language = target_lang
 
         # 3. Equip 105B Reasoning Agent with Zepto MCP capabilities and dialogue state
-        tools = current_zepto().get_chat_tools()
+        zepto = current_zepto()
+        is_live = zepto.is_authenticated
+        tools = [
+            tool for tool in zepto.get_chat_tools() if tool["function"]["name"] not in PROVIDER_CHECKOUT_TOOLS
+        ] + [VOICE_CHECKOUT_TOOL]
 
         # Build context from dialogue state: 1-sentence rolling summary + recent product IDs & names
         reply_language = "English (en-IN)" if target_lang == "en-IN" else target_lang
@@ -333,7 +355,10 @@ class VoiceOrchestrator:
             f"Write the reply in {reply_language}. Match this language even if earlier turns, "
             "examples, or tool results use a different language."
         )
-        context_notes: list[str] = []
+        context_notes = [
+            "This is the live Zepto shop. Cash on delivery is disabled."
+            if is_live else "This is the simulated shop. No payment or delivery takes place."
+        ]
         if state.rolling_summary:
             context_notes.append(f"Past session summary: {state.rolling_summary}")
         if state.last_referenced_product_names:
@@ -364,6 +389,8 @@ class VoiceOrchestrator:
         tool_logs: list[ToolExecutionLog] = []
         payment_link: str | None = None
         order_id: str | None = None
+        checkout_reply: str | None = None
+        demo_order: CheckoutResponse | None = None
 
         # 4. Invoke Sarvam 105B Conversational Model with max_tokens=256 for optimal latency
         try:
@@ -386,11 +413,27 @@ class VoiceOrchestrator:
         choice = choices[0] if choices else {}
         msg = choice.get("message") or {}
         tool_calls = msg.get("tool_calls") or []
+        normalized_message = " ".join(user_message.casefold().strip().rstrip(".!।").split())
+        if is_live and normalized_message in EXPLICIT_LIVE_CHECKOUT_PHRASES:
+            # Use the same checkout path even if the model answered with a question.
+            tool_calls = [{
+                "id": "explicit-checkout",
+                "type": "function",
+                "function": {"name": "checkout_order", "arguments": "{}"},
+            }]
 
         # 5. Handle tool calling with rate limiting and order confirmation guardrail
         if tool_calls:
             # Enforce request discipline: limit to MAX_TOOL_CALLS_PER_TURN
             allowed_calls = tool_calls[:MAX_TOOL_CALLS_PER_TURN]
+            checkout_calls = [tc for tc in allowed_calls if tc.get("function", {}).get("name") == "checkout_order"]
+            if checkout_calls:
+                # Checkout already uses the current cart, so skip redundant read calls.
+                cart_changes = [
+                    tc for tc in allowed_calls
+                    if tc.get("function", {}).get("name") in {"update_cart", "add_to_cart", "remove_from_cart", "clear_cart"}
+                ]
+                allowed_calls = cart_changes or checkout_calls[:1]
             clamped_msg = dict(msg)
             clamped_msg["tool_calls"] = allowed_calls
             messages.append(clamped_msg)
@@ -407,8 +450,37 @@ class VoiceOrchestrator:
                 tools_invoked.append(tool_name)
                 logger.info(f"Executing Zepto MCP tool via 105B Agent: '{tool_name}' with args: {tool_args}")
 
-                # Execute tool (zepto_client enforces the order confirmation guardrail internally)
-                tool_result = await current_zepto().call_tool(tool_name, tool_args, enforce_guardrail=True)
+                if tool_name == "checkout_order":
+                    try:
+                        order = await checkout_cart(CheckoutRequest(confirm_order=True, payment_method="UPI"))
+                    except HTTPException as exc:
+                        checkout_reply = str(exc.detail)
+                        tool_logs.append(ToolExecutionLog(tool_name=tool_name, status="error", summary=checkout_reply))
+                        break
+
+                    order_id = order.order_id
+                    payment_link = order.payment_link
+                    if is_live:
+                        action_type = "redirect_payment"
+                        estimate = (
+                            f"Delivery is estimated at {order.eta_minutes} minutes after payment. "
+                            if order.eta_minutes else ""
+                        )
+                        checkout_reply = (
+                            "Your Zepto order has started. Complete payment on the page that opens. "
+                            f"{estimate}Check the Zepto app for delivery details."
+                        )
+                    else:
+                        action_type = "order_placed"
+                        demo_order = order
+                        checkout_reply = order.message
+                    tool_logs.append(ToolExecutionLog(tool_name=tool_name, summary=checkout_reply))
+                    break
+
+                if tool_name in PROVIDER_CHECKOUT_TOOLS and tool_name not in ("create_order", "confirm_order_cod"):
+                    tool_result = {"status": "error", "message": "Use checkout_order for voice checkout."}
+                else:
+                    tool_result = await zepto.call_tool(tool_name, tool_args, enforce_guardrail=True)
                 resp_payload = tool_result.get("response", tool_result)
 
                 status = "success"
@@ -461,34 +533,6 @@ class VoiceOrchestrator:
                         summary = "Safe preview generated (live confirmation intercepted by guardrail)"
                     else:
                         summary = "Order preview created"
-                elif tool_name in ("create_online_payment_order", "confirm_online_payment_order"):
-                    structured = resp_payload.get("structuredContent") or {}
-                    payment_url = (
-                        resp_payload.get("payment_url")
-                        or resp_payload.get("paymentLink")
-                        or structured.get("paymentLink")
-                        or (structured.get("summary") or {}).get("paymentLink")
-                    )
-                    curr_order_id = (
-                        resp_payload.get("order_id")
-                        or resp_payload.get("orderId")
-                        or structured.get("orderId")
-                        or (structured.get("summary") or {}).get("orderId")
-                    )
-                    is_confirmed = (
-                        bool(tool_args.get("confirmOrder", False))
-                        or resp_payload.get("status") in ("confirmed", "INITIATED")
-                    )
-                    if payment_url and is_confirmed:
-                        action_type = "redirect_payment"
-                        payment_link = payment_url
-                        order_id = str(curr_order_id or "")
-                        summary = f"Initiated UPI checkout (Order: {order_id})"
-                        invalidate_cart_cache()
-                    elif order_guardrail_active:
-                        summary = "Safe preview generated (live confirmation intercepted by guardrail)"
-                    else:
-                        summary = "Online payment preview created"
                 elif tool_name == "list_saved_addresses":
                     summary = "Retrieved saved delivery addresses"
                 elif tool_name == "get_location_serviceability":
@@ -516,24 +560,27 @@ class VoiceOrchestrator:
                     }
                 )
 
-            # Re-invoke 105B with tool execution results to generate elder-friendly spoken text
-            try:
-                second_completion = await sarvam_client.chat_completion(
-                    messages=messages,
-                    tools=tools,
-                    tool_choice="none",
-                    max_tokens=256,
-                    model=settings.SARVAM_LLM_MODEL,
-                )
-                sec_choices = second_completion.get("choices") or [{}]
-                sec_choice = sec_choices[0] if sec_choices else {}
-                final_content = (sec_choice.get("message") or {}).get("content") or ""
-            except Exception as e:
-                logger.warning(f"Sarvam 105B second turn failed: {e}")
-                final_content = (
-                    f"I found {len(suggested_products)} matching items on Zepto for you. "
-                    "Would you like me to add them to your cart?"
-                )
+            if checkout_reply is not None:
+                final_content = checkout_reply
+            else:
+                # Re-invoke 105B with tool execution results to generate elder-friendly spoken text
+                try:
+                    second_completion = await sarvam_client.chat_completion(
+                        messages=messages,
+                        tools=tools,
+                        tool_choice="none",
+                        max_tokens=256,
+                        model=settings.SARVAM_LLM_MODEL,
+                    )
+                    sec_choices = second_completion.get("choices") or [{}]
+                    sec_choice = sec_choices[0] if sec_choices else {}
+                    final_content = (sec_choice.get("message") or {}).get("content") or ""
+                except Exception as e:
+                    logger.warning(f"Sarvam 105B second turn failed: {e}")
+                    final_content = (
+                        f"I found {len(suggested_products)} matching items on Zepto for you. "
+                        "Would you like me to add them to your cart?"
+                    )
         else:
             final_content = msg.get("content") or "How can I help with your groceries today?"
 
@@ -603,6 +650,7 @@ class VoiceOrchestrator:
             tool_logs=tool_logs,
             payment_link=payment_link,
             order_id=order_id,
+            demo_order=demo_order,
         )
 
     async def _process_mock_test_intent(

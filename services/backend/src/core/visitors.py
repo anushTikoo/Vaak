@@ -105,3 +105,11 @@ def next_mock_voice_turn(identifier: str) -> int:
             (identifier,),
         ).fetchone()
     return turns - 1
+
+
+def mock_voice_turn() -> int:
+    with database() as db:
+        row = db.execute(
+            "SELECT turns FROM mock_voice_turns WHERE visitor = ?", (visitor_id.get(),)
+        ).fetchone()
+    return row[0] if row else 0

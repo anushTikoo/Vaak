@@ -46,6 +46,7 @@ async def call_tool(body: CallToolRequest):
         name=body.tool_name,
         arguments=body.arguments,
         force_upstream=body.force_upstream,
+        enforce_guardrail=current_zepto().is_authenticated,
     )
     return result
 

@@ -1,6 +1,7 @@
 import logging
 import time
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import NAMESPACE_DNS, UUID, uuid5
 
 from fastapi import APIRouter, HTTPException, status
@@ -209,36 +210,34 @@ async def remove_cart_item(item_id: UUID):
 
 @router.post("/checkout", response_model=CheckoutResponse)
 async def checkout_cart(req: CheckoutRequest = CheckoutRequest()):
-    """Preview or place an order via Zepto MCP create_order or create_online_payment_order tool.
-
-    Guardrail Policy:
-    Spoken AI turns cannot place real orders. Live order confirmation (confirm_order=True)
-    is only permitted through an explicit visual touch tap on the Checkout / Confirm button.
-    """
+    """Preview a cart or submit a demo order or live online checkout."""
     is_upi = req.payment_method.upper() == "UPI"
     tool_to_call = "create_online_payment_order" if is_upi else "create_order"
 
-    if current_zepto().is_authenticated:
-        tool_result = await current_zepto().call_tool(
+    zepto = current_zepto()
+    if zepto.is_authenticated:
+        if req.confirm_order and not is_upi:
+            raise HTTPException(400, "Cash on delivery is disabled. Use UPI checkout.")
+        tool_result = await zepto.call_tool(
             tool_to_call,
             {"confirmOrder": req.confirm_order, "riderTip": req.rider_tip},
-            enforce_guardrail=not req.confirm_order,
         )
         resp_payload = tool_result.get("response") or tool_result
         structured = resp_payload.get("structuredContent") or {}
 
         if tool_result.get("status") == "error" or resp_payload.get("isError"):
             err_msg = ""
-            if "content" in resp_payload and isinstance(resp_payload["content"], list):
-                err_msg = resp_payload["content"][0].get("text", "")
+            content = resp_payload.get("content")
+            if isinstance(content, list) and content and isinstance(content[0], dict):
+                err_msg = content[0].get("text", "")
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=err_msg or "Order could not be created with Zepto. Check deliverability.",
             )
 
         items_out: list[CheckoutItem] = []
-        for it in structured.get("items", []):
-            raw_p = float(it.get("price", 0) or 0.0)
+        for it in structured.get("items") or resp_payload.get("items") or []:
+            raw_p = float(it.get("price") or it.get("unit_price") or 0.0)
             items_out.append(
                 CheckoutItem(
                     name=it.get("name", "Product"),
@@ -248,14 +247,29 @@ async def checkout_cart(req: CheckoutRequest = CheckoutRequest()):
                 )
             )
 
-        summary_data = structured.get("summary") if isinstance(structured.get("summary"), dict) else {}
+        summary_data = structured.get("summary")
+        if not isinstance(summary_data, dict):
+            summary_data = {}
+        total_items = (
+            structured.get("totalItems") or summary_data.get("totalItems") or resp_payload.get("total_items")
+            or sum(item.quantity for item in items_out)
+        )
         order_id = str(
             summary_data.get("orderId")
             or structured.get("orderId")
-            or f"ZEP-{int(time.time())}"
-        )
+            or resp_payload.get("order_id")
+            or ""
+        ) or None
         order_code = summary_data.get("orderCode") or structured.get("orderCode")
-        payment_link = structured.get("paymentLink") or summary_data.get("paymentLink")
+        payment_link = (
+            structured.get("paymentLink") or summary_data.get("paymentLink")
+            or structured.get("paymentUrl") or summary_data.get("paymentUrl")
+            or resp_payload.get("paymentLink") or resp_payload.get("payment_url")
+        )
+        eta = (
+            structured.get("etaInMinutes") or summary_data.get("etaInMinutes")
+            or structured.get("etaMinutes") or summary_data.get("etaMinutes") or resp_payload.get("eta_minutes")
+        )
 
         raw_to_pay = float(structured.get("toPayAmount") or summary_data.get("toPayAmount") or 0.0)
         to_pay_val = round(raw_to_pay / 100.0, 2) if raw_to_pay >= 500 else round(raw_to_pay, 2)
@@ -266,41 +280,33 @@ async def checkout_cart(req: CheckoutRequest = CheckoutRequest()):
         raw_pack = float(structured.get("packagingFee") or 0.0)
         pack_val = round(raw_pack / 100.0, 2) if raw_pack >= 500 else round(raw_pack, 2)
 
-        addr = structured.get("deliveryAddress", {})
+        addr = structured.get("deliveryAddress") or {}
         addr_text = addr.get("addressLine") or addr.get("label") or "Home"
 
         if req.confirm_order:
+            url = urlsplit(payment_link) if isinstance(payment_link, str) else None
+            if not url or url.scheme != "https" or not url.hostname:
+                raise HTTPException(502, "Zepto did not return a payment page. Check the Zepto app before trying again.")
             invalidate_cart_cache()
-            status_str = "INITIATED" if is_upi else "confirmed"
-            msg = (
-                "Zepto UPI order created! Complete payment in your UPI app."
-                if is_upi
-                else "Your Zepto order has been placed successfully! Estimated delivery in 10 minutes."
-            )
             return CheckoutResponse(
                 is_preview=False,
-                status=status_str,
+                status="INITIATED",
                 order_id=order_id,
                 order_code=order_code,
-                payment_method="UPI" if is_upi else "COD",
+                payment_method="UPI",
                 payment_link=payment_link,
                 subtotal=sub_val,
                 delivery_fee=del_val,
                 packaging_fee=pack_val,
                 to_pay=to_pay_val,
-                total_items=structured.get("totalItems", len(items_out)),
+                total_items=total_items,
                 items=items_out,
                 delivery_address=addr_text,
-                eta_minutes=structured.get("etaInMinutes") or 10,
+                eta_minutes=eta,
                 requires_confirmation=False,
-                message=msg,
+                message="Zepto checkout started. Complete payment on the UPI page.",
             )
 
-        preview_msg = (
-            "Order summary ready with UPI payment. Tap Confirm Order to proceed to UPI."
-            if is_upi
-            else "Order summary ready. Tap Confirm Order to place."
-        )
         return CheckoutResponse(
             is_preview=True,
             status="preview",
@@ -312,18 +318,20 @@ async def checkout_cart(req: CheckoutRequest = CheckoutRequest()):
             delivery_fee=del_val,
             packaging_fee=pack_val,
             to_pay=to_pay_val,
-            total_items=structured.get("totalItems", len(items_out)),
+            total_items=total_items,
             items=items_out,
             delivery_address=addr_text,
-            eta_minutes=structured.get("etaInMinutes") or 10,
+            eta_minutes=eta,
             requires_confirmation=True,
-            message=preview_msg,
+            message="Order summary ready. Would you like me to place your order?",
         )
 
     demo_cart = Cart()
 
     def clear(cart: Cart) -> None:
         nonlocal demo_cart
+        if not cart.items:
+            raise HTTPException(400, "Your cart is empty. Add something before placing an order.")
         demo_cart = cart.model_copy(deep=True)
         cart.items.clear()
 
@@ -359,7 +367,7 @@ async def checkout_cart(req: CheckoutRequest = CheckoutRequest()):
             delivery_address="Home (Test)",
             eta_minutes=10,
             requires_confirmation=False,
-            message="Simulated order placed.",
+            message="Simulated order placed. The demo estimate is 10 minutes.",
         )
 
     return CheckoutResponse(
@@ -375,5 +383,22 @@ async def checkout_cart(req: CheckoutRequest = CheckoutRequest()):
         delivery_address="Home (Test)",
         eta_minutes=10,
         requires_confirmation=True,
-        message="Order summary ready. Tap Confirm Order to place.",
+        message="Order summary ready. Would you like me to place your order?",
     )
+
+
+@router.get("/checkout/{order_id}/status")
+async def checkout_payment_status(order_id: str):
+    zepto = current_zepto()
+    if not zepto.is_authenticated:
+        raise HTTPException(403, "Connect Zepto to check payment status.")
+    result = await zepto.call_tool("check_payment_status", {"orderId": order_id})
+    payload = result.get("response") or {}
+    if result.get("status") == "error" or payload.get("isError"):
+        raise HTTPException(502, "Zepto payment status is unavailable.")
+    structured = payload.get("structuredContent") or payload
+    payment_status = structured.get("paymentStatus") or structured.get("payment_status")
+    paid = str(payment_status).upper() in {"PAID", "SUCCESS", "CHARGED"}
+    if not payment_status:
+        paid = str(structured.get("status")).upper() in {"PAID", "CHARGED"}
+    return {"paid": paid}

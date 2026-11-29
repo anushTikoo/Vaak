@@ -13,12 +13,12 @@ import { useShop } from './shop-context';
 import { ThemedText } from './themed-text';
 import { ThemedView } from './themed-view';
 
-export default function AppTabs() {
+export default function AppTabs({ developerMode }: { developerMode: boolean }) {
   const shop = useShop();
   return (
     <Tabs>
       <TabList asChild>
-        <ThemedView type="backgroundElement" role="navigation" style={styles.header}>
+        <ThemedView type="backgroundElement" role="navigation" style={StyleSheet.flatten([styles.header, !developerMode && styles.hidden])}>
           <TabTrigger name="home" href="/" asChild>
             <TabButton>Voice</TabButton>
           </TabTrigger>
@@ -52,6 +52,7 @@ export function TabButton({ children, isFocused, ...props }: TabTriggerSlotProps
 }
 
 const styles = StyleSheet.create({
+  hidden: { display: 'none' },
   header: {
     flexDirection: 'row',
     flexWrap: 'wrap',
