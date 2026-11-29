@@ -1,12 +1,21 @@
+import asyncio
+import base64
+import io
 import json
 import re
+import subprocess
+import wave
 from collections import OrderedDict
+from functools import lru_cache
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Lock
 from typing import Any
 
 from src.core.config import settings
 from src.core.errors import VaakException
-from src.core.visitors import next_mock_voice_turn, visitor_id
 from src.core.logging import logger
+from src.core.visitors import next_mock_voice_turn, visitor_id
 
 LANGUAGE_SPEAKER_MAP = {
     "hi-IN": ("hi-IN", "simran_hi_assistant"),
@@ -40,6 +49,54 @@ def _check_sarvam_response(response) -> None:
     if response.status_code in (401, 403):
         raise VaakException("Sarvam rejected the configured key. Check the server configuration.", 503)
     response.raise_for_status()
+
+
+PIPER_ENGLISH_MODEL = Path("/opt/vaak/voices/en_US-ljspeech-high.onnx")
+_piper_lock = Lock()
+
+
+@lru_cache(maxsize=1)
+def _load_piper_voice():
+    from onnxruntime import InferenceSession, SessionOptions
+    from piper import PiperVoice
+    from piper.config import PiperConfig
+
+    config_path = PIPER_ENGLISH_MODEL.with_suffix(".onnx.json")
+    config = PiperConfig.from_dict(json.loads(config_path.read_text(encoding="utf-8")))
+    options = SessionOptions()
+    options.intra_op_num_threads = 2
+    session = InferenceSession(str(PIPER_ENGLISH_MODEL), options, providers=["CPUExecutionProvider"])
+    return PiperVoice(session=session, config=config)
+
+
+def _synthesize_offline(text: str, language: str) -> str:
+    voice = language.split("-", 1)[0]
+    if voice == "en":
+        try:
+            if PIPER_ENGLISH_MODEL.is_file():
+                audio = io.BytesIO()
+                with _piper_lock, wave.open(audio, "wb") as wav_file:
+                    _load_piper_voice().synthesize_wav(text, wav_file)
+                return base64.b64encode(audio.getvalue()).decode("ascii")
+        except Exception as exc:
+            logger.warning("Piper speech synthesis failed (%s). Trying eSpeak NG.", type(exc).__name__)
+
+    try:
+        with TemporaryDirectory() as directory:
+            audio_path = Path(directory) / "reply.wav"
+            subprocess.run(
+                ["espeak-ng", "--stdin", "-b", "1", "-v", voice, "-w", str(audio_path)],
+                input=text.encode("utf-8"),
+                capture_output=True,
+                check=True,
+                timeout=5,
+            )
+            return base64.b64encode(audio_path.read_bytes()).decode("ascii")
+    except FileNotFoundError:
+        return ""
+    except (OSError, subprocess.SubprocessError):
+        logger.warning("Offline speech synthesis failed for %s", language)
+        return ""
 
 
 class SarvamClient:
@@ -217,6 +274,9 @@ class SarvamClient:
 
         lang_code, speaker = LANGUAGE_SPEAKER_MAP.get(target_lang, ("en-IN", "simran_en_conversation"))
 
+        if not self.is_configured:
+            return await asyncio.to_thread(_synthesize_offline, sanitized_text, lang_code)
+
         # LRU Audio Cache: Check if synthesized audio already exists
         normalized_key_text = sanitized_text.strip().lower()
         cache_key = f"{lang_code}:{normalized_key_text}"
@@ -225,9 +285,6 @@ class SarvamClient:
             logger.info(f"SarvamClient: Audio cache HIT for '{cache_key}'. Bypassing TTS API call.")
             self._audio_cache.move_to_end(cache_key)
             return self._audio_cache[cache_key]
-
-        if not self.is_configured:
-            return ""
 
         import httpx
 
@@ -257,8 +314,6 @@ class SarvamClient:
         return ""
 
     async def generate_speech(self, text: str, language: str = "en-IN") -> bytes:
-        import base64
-
         b64 = await self.generate_speech_base64(text, language)
         if b64:
             return base64.b64decode(b64)

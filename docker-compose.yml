@@ -5,6 +5,7 @@ services:
       dockerfile: docker/web.Dockerfile
     ports:
       - "3000:3000"
+      - "127.0.0.1:8000:3000"
     depends_on:
       backend:
         condition: service_healthy
@@ -19,7 +20,7 @@ services:
     environment:
       ENVIRONMENT: production
       DEBUG: "false"
-      ZEPTO_REDIRECT_URI: ${ZEPTO_REDIRECT_URI:-http://localhost:3000/api/v1/auth/zepto/callback}
+      ZEPTO_REDIRECT_URI: ${ZEPTO_REDIRECT_URI:-http://localhost:8000/api/v1/auth/zepto/callback}
       VISITOR_DB_PATH: /app/var/visitors.sqlite3
     volumes:
       - visitor-data:/app/var

@@ -8,8 +8,8 @@ from uuid import UUID, uuid4
 from src.api.routes.cart import invalidate_cart_cache
 from src.core.config import settings
 from src.core.errors import VaakException
-from src.core.visitors import visitor_id, visitor_shop
 from src.core.logging import logger
+from src.core.visitors import visitor_id, visitor_shop
 from src.schemas.chat import ChatMessageResponse, ProductCard, ToolExecutionLog
 from src.services.sarvam.client import sarvam_client
 from src.services.zepto.client import current_zepto
@@ -327,7 +327,12 @@ class VoiceOrchestrator:
         tools = current_zepto().get_chat_tools()
 
         # Build context from dialogue state: 1-sentence rolling summary + recent product IDs & names
-        system_content = VAAK_105B_SYSTEM_PROMPT
+        reply_language = "English (en-IN)" if target_lang == "en-IN" else target_lang
+        system_content = (
+            f"{VAAK_105B_SYSTEM_PROMPT}\n\n"
+            f"Write the reply in {reply_language}. Match this language even if earlier turns, "
+            "examples, or tool results use a different language."
+        )
         context_notes: list[str] = []
         if state.rolling_summary:
             context_notes.append(f"Past session summary: {state.rolling_summary}")
@@ -530,25 +535,25 @@ class VoiceOrchestrator:
                     "Would you like me to add them to your cart?"
                 )
         else:
-            final_content = msg.get("content") or "Namaste! How may I assist you with your groceries today?"
+            final_content = msg.get("content") or "How can I help with your groceries today?"
 
-        # 6. Translation: Translate back into user's language if target is Indic and reply is in English
-        final_text = final_content.strip() or "Namaste! I have processed your request, Ji."
-        final_detected_lang = sarvam_client.detect_language(final_text)
-        if target_lang != "en-IN" and final_detected_lang != target_lang:
+        final_text = final_content.strip() or "How can I help with your groceries today?"
+        detected_reply_lang = sarvam_client.detect_language(final_text)
+        output_lang = target_lang
+        if detected_reply_lang != target_lang:
             try:
-                final_text = await sarvam_client.translate_text(
+                translated_text = await sarvam_client.translate_text(
                     text=final_text,
                     target_language_code=target_lang,
                     source_language_code="auto",
                 )
-                final_detected_lang = target_lang
             except Exception as e:
-                logger.warning(f"Translation step failed: {e}. Retaining original text.")
-        elif target_lang == "en-IN" and final_detected_lang != "en-IN":
-            # If target_lang was deemed en-IN but model actually replied in Indic, align target_lang to the actual reply
-            target_lang = final_detected_lang
-            state.session_language = target_lang
+                logger.warning(f"Translation step failed: {e}")
+                translated_text = ""
+            if translated_text.strip() and translated_text.strip() != final_text:
+                final_text = translated_text
+            else:
+                output_lang = detected_reply_lang
 
         # Clean markdown formatting so React Native UI text never displays raw asterisks
         clean_reply_text = re.sub(r"[#*_`~]+", "", final_text).strip()
@@ -560,7 +565,7 @@ class VoiceOrchestrator:
         audio_b64: str | None = None
         if generate_audio:
             try:
-                audio_b64 = await sarvam_client.generate_speech_base64(spoken_text, language=target_lang)
+                audio_b64 = await sarvam_client.generate_speech_base64(spoken_text, language=output_lang)
             except Exception as e:
                 logger.warning(f"Sarvam TTS audio generation failed: {e}")
         else:
@@ -591,7 +596,7 @@ class VoiceOrchestrator:
             spoken_text=spoken_text,
             suggested_products=deduped_products,
             action_type=action_type,
-            detected_language=target_lang,
+            detected_language=output_lang,
             audio_base64=audio_b64 or None,
             order_guardrail_active=order_guardrail_active,
             tools_invoked=tools_invoked,

@@ -64,6 +64,34 @@ async def test_sarvam_105b_smart_routing_english_greeting_skips_zepto_mcp(client
         assert data["action_type"] == "none"
 
 
+@pytest.mark.parametrize("language", ["en-IN", "auto"])
+@pytest.mark.asyncio
+async def test_english_greeting_keeps_english_when_model_replies_in_hindi(client, language):
+    hindi_reply = "मैं ठीक हूँ, धन्यवाद!"
+    english_reply = "I'm doing well, thank you!"
+    completion = {"choices": [{"message": {"content": hindi_reply}}]}
+
+    with (
+        patch.object(sarvam_client, "chat_completion", return_value=completion) as complete,
+        patch.object(sarvam_client, "translate_text", return_value=english_reply) as translate,
+        patch.object(sarvam_client, "generate_speech_base64", return_value="") as speak,
+    ):
+        response = await client.post(
+            "/api/v1/chat/message",
+            json={"message": "Hi, how are you?", "language": language},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["reply_text"] == english_reply
+    assert response.json()["spoken_text"] == english_reply
+    assert response.json()["detected_language"] == "en-IN"
+    assert "English (en-IN)" in complete.call_args.kwargs["messages"][0]["content"]
+    translate.assert_awaited_once_with(
+        text=hindi_reply, target_language_code="en-IN", source_language_code="auto"
+    )
+    speak.assert_awaited_once_with(english_reply, language="en-IN")
+
+
 @pytest.mark.asyncio
 async def test_sarvam_105b_agent_executes_zepto_mcp_product_search(client):
     """When a grocery intent is identified, the 105B agent calls Zepto search and returns products."""
@@ -760,7 +788,8 @@ async def test_process_user_intent_handles_empty_choices_safely():
 
         assert res.reply_text is not None
         assert len(res.reply_text) > 0
-        assert "Namaste" in res.reply_text
+        assert res.reply_text == "How can I help with your groceries today?"
+        assert res.detected_language == "en-IN"
 
 
 @pytest.mark.asyncio

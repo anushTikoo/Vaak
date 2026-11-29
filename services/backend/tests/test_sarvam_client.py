@@ -38,7 +38,6 @@ async def test_unconfigured_client_returns_repeatable_three_turn_dev_dialogue(mo
     assert fourth["transcript"] == first["transcript"]
     assert all(result["is_stub"] is True for result in (first, second, third, fourth))
     assert all(result["detected_language"] == "en-IN" for result in (first, second, third))
-    assert await client.generate_speech("hello") == b""
 
 
 @pytest.mark.asyncio
