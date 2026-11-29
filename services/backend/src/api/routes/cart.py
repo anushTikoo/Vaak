@@ -379,7 +379,7 @@ async def checkout_cart(req: CheckoutRequest = CheckoutRequest()):
             delivery_address="Home (Test)",
             eta_minutes=10,
             requires_confirmation=False,
-            message="Simulated order placed. The demo estimate is 10 minutes.",
+            message="Simulated order placed.",
         )
 
     return CheckoutResponse(

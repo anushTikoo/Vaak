@@ -69,7 +69,7 @@ async def test_configured_sarvam_places_demo_order_on_first_hindi_request(client
 
     # Replay the preview-only checkout tool call that caused the repeated question.
     completion = AsyncMock(return_value=checkout_tool({"confirmOrder": False}))
-    translation = AsyncMock(return_value="डेमो ऑर्डर हो गया है। अनुमानित समय १० मिनट है।")
+    translation = AsyncMock(return_value="डेमो ऑर्डर हो गया है।")
     monkeypatch.setattr(sarvam_client, "chat_completion", completion)
     monkeypatch.setattr(sarvam_client, "translate_text", translation)
 
@@ -79,7 +79,7 @@ async def test_configured_sarvam_places_demo_order_on_first_hindi_request(client
     assert placed["demo_order"]["eta_minutes"] == 10
     assert placed["detected_language"] == "hi-IN"
     assert placed["reply_text"] == translation.return_value
-    assert "10 minutes" in translation.await_args.kwargs["text"]
+    assert translation.await_args.kwargs["text"] == "Simulated order placed."
     assert "demo cart" not in translation.await_args.kwargs["text"].lower()
     assert (await client.get("/api/v1/cart")).json()["total_items"] == 0
     completion.assert_awaited_once()
