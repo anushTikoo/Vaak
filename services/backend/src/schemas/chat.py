@@ -45,5 +45,6 @@ class ChatMessageResponse(BaseModel):
     tool_logs: list[ToolExecutionLog] = Field(default_factory=list)
     payment_link: str | None = None
     order_id: str | None = None
+    updated_cart: Cart | None = None
     reviewed_cart: Cart | None = None
     demo_order: CheckoutResponse | None = None

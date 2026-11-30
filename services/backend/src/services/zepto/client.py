@@ -13,6 +13,7 @@ from src.core.logging import logger
 from src.core.visitors import cash_on_delivery_enabled, refresh_zepto, sandbox_cart, visitor_id, visitor_shop
 from src.schemas.cart import Cart, CartItem
 from src.services.sarvam.client import sarvam_client
+from src.services.zepto.demo_catalog import CATALOG, search_catalog
 
 CART_UPDATE_TOOLS = frozenset({"update_cart", "add_to_cart", "remove_from_cart"})
 
@@ -175,6 +176,7 @@ ZEPTO_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "update_cart",
+        "skip_batch_test": True,
         "category": "Cart Management",
         "description": "Add, modify quantity, or remove items from the live Zepto cart.",
         "parameters": {
@@ -182,13 +184,25 @@ ZEPTO_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "productVariantId": {"type": "string", "description": "Product variant UUID"},
                 "quantity": {"type": "integer", "description": "New unit count (0 to remove)", "default": 1},
+                "cartItems": {
+                    "type": "array",
+                    "description": "For multiple items, send their exact variant IDs and desired final quantities.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "productVariantId": {"type": "string"},
+                            "quantity": {"type": "integer", "minimum": 0},
+                        },
+                        "required": ["productVariantId", "quantity"],
+                    },
+                },
                 "replaceCart": {
                     "type": "boolean",
                     "description": "Replace entire cart with these items",
                     "default": False,
                 },
             },
-            "required": ["productVariantId", "quantity"],
+            "oneOf": [{"required": ["productVariantId", "quantity"]}, {"required": ["cartItems"]}],
         },
         "default_input": {"productVariantId": "23037033-b0ab-4109-82b6-30f3a2a2cf84", "quantity": 1},
     },
@@ -906,8 +920,8 @@ class ZeptoMCPClient:
                 "tool_name": name,
                 "input_arguments": args,
                 "raw_rpc_request": payload,
-                "status": "success",
-                "status_code": 200,
+                "status": "error" if mock_result.get("status") == "error" else "success",
+                "status_code": 422 if mock_result.get("status") == "error" else 200,
                 "source": "sandbox_mock",
                 "is_authenticated": False,
                 "endpoint": self.endpoint,
@@ -928,29 +942,43 @@ class ZeptoMCPClient:
             return {**cart.model_dump(mode="json"), "total_payable": cart.subtotal}
         if name == "clear_cart":
             return sandbox_cart(lambda cart: cart.items.clear()).model_dump(mode="json")
-        if name in ("update_cart", "add_to_cart", "remove_from_cart"):
-            pid = str(args.get("productVariantId") or args.get("product_id") or args.get("item_id") or "")
-            quantity = 0 if name == "remove_from_cart" else int(args.get("quantity", 1))
-            catalog = self._generate_sandbox_response("search_products", {"query": "", "limit": 100})["items"]
-            product = next((item for item in catalog if item["product_id"] == pid), None)
-            if not product:
-                return {"status": "error", "message": "Product is unavailable in the demo shop."}
+        if name in CART_UPDATE_TOOLS:
+            entries = args.get("cartItems", [args])
+            if not isinstance(entries, list) or not entries:
+                return {"status": "error", "message": "Please choose an item to update."}
+            changes = {}
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    return {"status": "error", "message": "Please choose a product from the demo shop."}
+                pid = product_variant_id(entry) or entry.get("item_id")
+                quantity = 0 if name == "remove_from_cart" else entry.get("quantity", 1)
+                if pid not in CATALOG or pid in changes:
+                    return {"status": "error", "message": "I couldn’t identify that item in the demo shop."}
+                if type(quantity) is not int or quantity < 0:
+                    return {"status": "error", "message": "Please give a whole number for the quantity."}
+                changes[pid] = quantity
 
             def update(cart: Cart) -> None:
-                item = next((item for item in cart.items if item.product_id == pid), None)
-                if quantity <= 0:
-                    if item:
-                        cart.items.remove(item)
-                elif item:
-                    item.quantity = item.quantity + quantity if name == "add_to_cart" else quantity
-                else:
-                    cart.items.append(CartItem(
-                        product_id=pid, quantity=quantity, name=product["name"],
-                        unit_price=product["price"], pack_size=product["pack_size"],
-                        image_url=product["image_url"],
-                    ))
+                if _is_truthy(args.get("replaceCart")):
+                    cart.items.clear()
+                for pid, quantity in changes.items():
+                    product = CATALOG[pid]
+                    item = next((item for item in cart.items if item.product_id == pid), None)
+                    if quantity == 0:
+                        if item:
+                            cart.items.remove(item)
+                    elif item:
+                        item.quantity = item.quantity + quantity if name == "add_to_cart" else quantity
+                    else:
+                        cart.items.append(CartItem(
+                            product_id=pid, quantity=quantity, name=product["name"],
+                            unit_price=product["price"], pack_size=product["pack_size"],
+                            image_url=product["image_url"],
+                        ))
 
-            return {"status": "success", "item_id": pid, "cart_summary": sandbox_cart(update).model_dump(mode="json")}
+            cart = sandbox_cart(update)
+            return {"status": "success", "item_id": next(iter(changes)), "changed_ids": list(changes),
+                    "cart_summary": cart.model_dump(mode="json")}
         if name in ("create_online_payment_order", "confirm_online_payment_order"):
             result = self._generate_sandbox_response(name, args)
             result.pop("payment_url", None)
@@ -961,94 +989,11 @@ class ZeptoMCPClient:
     def _generate_sandbox_response(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         """Generate realistic quick-commerce dark store responses for each tool."""
         if name in ("search_products", "search_multiple_products"):
-            if "queries" in args and isinstance(args["queries"], list):
-                query = " ".join(str(q) for q in args["queries"]).lower()
-            else:
-                query = str(args.get("query", "groceries")).lower()
+            queries = args.get("queries") or [args.get("query", "groceries")]
             limit = int(args.get("limit", args.get("quantity", 5)))
-
-            catalog = [
-                {
-                    "product_id": "z_milk_toned_1l",
-                    "name": "Amul Taaza Toned Fresh Milk",
-                    "price": 54.0,
-                    "mrp": 54.0,
-                    "pack_size": "1 L",
-                    "is_available": True,
-                    "category": "Dairy, Bread & Eggs",
-                    "eta_minutes": 10,
-                    "image_url": "https://cdn.zeptonow.com/production/ik-seo/tr:w-200,h-200,cm-pad_resize/catalog/amul_milk.jpg",
-                },
-                {
-                    "product_id": "z_eggs_6pk",
-                    "name": "Eggoz Farm Fresh White Eggs - Pack of 6",
-                    "price": 58.0,
-                    "mrp": 65.0,
-                    "pack_size": "6 pcs",
-                    "is_available": True,
-                    "category": "Dairy, Bread & Eggs",
-                    "eta_minutes": 10,
-                    "image_url": "https://cdn.zeptonow.com/production/ik-seo/tr:w-200,h-200,cm-pad_resize/catalog/eggoz_6.jpg",
-                },
-                {
-                    "product_id": "z_bread_brown_400g",
-                    "name": "English Oven 100% Whole Wheat Brown Bread",
-                    "price": 45.0,
-                    "mrp": 50.0,
-                    "pack_size": "400 g",
-                    "is_available": True,
-                    "category": "Bakery & Breads",
-                    "eta_minutes": 10,
-                    "image_url": "https://cdn.zeptonow.com/production/ik-seo/tr:w-200,h-200,cm-pad_resize/catalog/brown_bread.jpg",
-                },
-                {
-                    "product_id": "z_butter_100g",
-                    "name": "Amul Pasteurised Butter",
-                    "price": 56.0,
-                    "mrp": 60.0,
-                    "pack_size": "100 g",
-                    "is_available": True,
-                    "category": "Dairy & Milk Products",
-                    "eta_minutes": 10,
-                    "image_url": "https://cdn.zeptonow.com/production/ik-seo/tr:w-200,h-200,cm-pad_resize/catalog/amul_butter.jpg",
-                },
-                {
-                    "product_id": "z_atta_5kg",
-                    "name": "Aashirvaad Superior MP Sharbati Whole Wheat Atta",
-                    "price": 275.0,
-                    "mrp": 310.0,
-                    "pack_size": "5 kg",
-                    "is_available": True,
-                    "category": "Atta, Rice & Dal",
-                    "eta_minutes": 10,
-                    "image_url": "https://cdn.zeptonow.com/production/ik-seo/tr:w-200,h-200,cm-pad_resize/catalog/aashirvaad_atta.jpg",
-                },
-            ]
-
-            stopwords = {
-                "i",
-                "need",
-                "and",
-                "or",
-                "the",
-                "a",
-                "an",
-                "in",
-                "of",
-                "to",
-                "with",
-                "want",
-                "some",
-                "please",
-                "kardo",
-                "daal",
-                "do",
-                "chahiye",
-            }
-            query_words = [w for w in query.split() if len(w) > 2 and w not in stopwords]
-
-            filtered = [item for item in catalog if any(word in item["name"].lower() for word in query_words)]
-            items = (filtered if filtered else catalog)[:limit]
+            items = list({
+                item["product_id"]: item for query in queries for item in search_catalog(str(query), limit)
+            }.values())
 
             return {
                 "items": items,
@@ -1069,22 +1014,11 @@ class ZeptoMCPClient:
                 or args.get("product_id")
                 or args.get("productVariantId", "23037033-b0ab-4109-82b6-30f3a2a2cf84")
             )
-            return {
-                "product_id": product_id,
-                "name": "Amul Taaza Toned Fresh Milk",
-                "brand": "Amul",
-                "price": 54.0,
-                "mrp": 54.0,
-                "discount_percent": 0,
-                "pack_size": "1 L",
-                "is_available": True,
-                "available_stock": 38,
-                "nutrition_facts": "Energy: 58 kcal, Protein: 3.1g, Fat: 3.0g, Carbohydrate: 4.7g per 100ml",
-                "shelf_life": "2 days from manufacturing",
-                "serving_store": "blr_indiranagar_darkstore_04",
-                "eta_minutes": 10,
-                "image_url": "https://cdn.zeptonow.com/production/ik-seo/tr:w-200,h-200,cm-pad_resize/catalog/amul_milk.jpg",
-            }
+            # The tools explorer uses the live milk variant as its example input.
+            key = "z_milk_toned_1l" if product_id == "23037033-b0ab-4109-82b6-30f3a2a2cf84" else product_id
+            if key not in CATALOG:
+                return {"status": "error", "message": "Product is unavailable in the demo shop."}
+            return {**CATALOG[key], "product_id": product_id, "available_stock": 38}
 
         elif name in ("get_cart", "view_cart"):
             return {

@@ -662,7 +662,7 @@ export default function VoiceHomeScreen() {
 
           // Refresh live cart so any tool updates from the 105B agent reflect in the mobile UI
           try {
-            const updatedCart = chatRes.reviewed_cart ?? await VaakApi.getCart();
+            const updatedCart = chatRes.reviewed_cart ?? chatRes.updated_cart ?? await VaakApi.getCart();
             if (!abortController.signal.aborted && currentRequestId === requestIdRef.current) {
               setCart(updatedCart);
             }
@@ -875,7 +875,7 @@ export default function VoiceHomeScreen() {
 
       // Refresh live cart state
       try {
-        const updatedCart = chatRes.reviewed_cart ?? await VaakApi.getCart();
+        const updatedCart = chatRes.reviewed_cart ?? chatRes.updated_cart ?? await VaakApi.getCart();
         if (!abortController.signal.aborted && currentRequestId === requestIdRef.current) {
           setCart(updatedCart);
         }

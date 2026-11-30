@@ -413,6 +413,7 @@ class VoiceOrchestrator:
         # 3. Equip 105B Reasoning Agent with Zepto MCP capabilities and dialogue state
         zepto = current_zepto()
         is_live = zepto.is_authenticated
+        configured_demo = not is_live and sarvam_client.is_configured
         use_cod = is_live and cash_on_delivery_enabled()
         payment_method = "COD" if use_cod else "UPI"
         if use_cod:
@@ -438,13 +439,26 @@ class VoiceOrchestrator:
             "examples, or tool results use a different language."
         )
         context_notes = [payment_context]
+        if configured_demo:
+            context_notes.append(
+                "Interpret the shopper's request in their language. Search using the English grocery name. "
+                "For a request to add a new product, search and then call update_cart with its exact result ID. "
+                "For a follow-up referring to a known product, update it directly. For browsing, only search. "
+                "Only update for an explicit change or acceptance of an offered item. Never substitute a different "
+                "brand, dietary requirement or pack. Ask if the requested item is unavailable or ambiguous. "
+                "Quantities in update_cart are final counts, including any units already in the cart."
+            )
+            basket = await load_cart()
+            if basket.items:
+                quantities = ", ".join(f"{item.name} [{item.product_id}]: {item.quantity}" for item in basket.items)
+                context_notes.append(f"Current demo cart quantities: {quantities}")
         if review_checkout and pending_review:
             context_notes.append("The shopper has heard an order review and their approval is pending.")
         if state.rolling_summary:
             context_notes.append(f"Past session summary: {state.rolling_summary}")
         if state.recent_products:
             recent = list(state.recent_products.items())[:5]
-            if is_live:
+            if is_live or configured_demo:
                 matched_products = "\n".join(
                     f"- {product.name} [{variant}]" + (f", pack size {product.pack_size}" if product.pack_size else "")
                     for variant, product in recent
@@ -476,6 +490,7 @@ class VoiceOrchestrator:
         order_id: str | None = None
         checkout_reply: str | None = None
         cart_replies: list[str] = []
+        updated_cart: Cart | None = None
         reviewed_cart: Cart | None = None
         demo_order: CheckoutResponse | None = None
 
@@ -507,6 +522,28 @@ class VoiceOrchestrator:
         choice = choices[0] if choices else {}
         msg = choice.get("message") or {}
         tool_calls = msg.get("tool_calls") or []
+        demo_prompts = {
+            "GREETING": "Hello! What would you like to shop for?",
+            "THANKS": "You’re welcome.",
+            "HELP": "You can ask me to find groceries, change your cart, or place a demo order.",
+        }
+        if configured_demo and not tool_calls and not review_request:
+            # Some completions narrate an action without making the tool call. Give the
+            # router one chance to recover, without replaying any side effects.
+            retry_messages = [{"role": "system", "content": system_content + (
+                "\nIf the last request requires a shopping tool, call it now. "
+                "For a greeting, thanks or help, reply with only GREETING, THANKS or HELP."
+            )}, *messages[1:]]
+            try:
+                retry = await sarvam_client.chat_completion(
+                    messages=retry_messages, tools=tools, tool_choice="auto",
+                    max_tokens=256, model=settings.SARVAM_LLM_MODEL,
+                )
+                msg = (retry.get("choices") or [{}])[0].get("message") or {}
+                tool_calls = msg.get("tool_calls") or []
+            except Exception as exc:
+                logger.warning("Demo cart routing retry failed: %s", type(exc).__name__)
+                msg = {}
         if not review_checkout and is_live and explicit_checkout:
             # Use the same checkout path even if the model answered with a question.
             tool_calls = [{
@@ -539,7 +576,9 @@ class VoiceOrchestrator:
             clamped_msg["tool_calls"] = allowed_calls
             messages.append(clamped_msg)
 
-            for tc in allowed_calls:
+            pending_calls = list(allowed_calls)
+            while pending_calls:
+                tc = pending_calls.pop(0)
                 func = tc.get("function", {})
                 tool_name = func.get("name", "")
                 raw_args = func.get("arguments", "{}")
@@ -552,6 +591,12 @@ class VoiceOrchestrator:
 
                 tools_invoked.append(tool_name)
                 logger.info(f"Executing Zepto MCP tool via 105B Agent: '{tool_name}' with args: {tool_args}")
+
+                if configured_demo and tool_name not in {tool["function"]["name"] for tool in tools}:
+                    summary = "I couldn’t make that change. Please tell me which item you want."
+                    cart_replies.append(summary)
+                    tool_logs.append(ToolExecutionLog(tool_name=tool_name, status="error", summary=summary))
+                    continue
 
                 if tool_name == "checkout_order":
                     try:
@@ -652,6 +697,26 @@ class VoiceOrchestrator:
                     tool_result = await zepto.call_tool(tool_name, tool_args, enforce_guardrail=True)
                 resp_payload = tool_result.get("response", tool_result)
 
+                if (not is_live and visitor_id.get() and tool_name in CART_UPDATE_TOOLS
+                        and (configured_demo or tool_result.get("status") == "error")):
+                    if tool_result.get("status") == "success" and "cart_summary" in resp_payload:
+                        updated_cart = Cart.model_validate(resp_payload["cart_summary"])
+                        changed = set(resp_payload["changed_ids"])
+                        items = [f"{item.quantity} of {item.name}" for item in updated_cart.items
+                                 if item.product_id in changed]
+                        summary = ("Your demo cart now has " + ", ".join(items) + "."
+                                   if items else "I removed the selected items from your demo cart.")
+                        action_type = "cart_updated"
+                        status = "success"
+                    else:
+                        summary = resp_payload.get("message") or "I couldn’t update your demo cart."
+                        status = "error"
+                    cart_replies.append(summary)
+                    tool_logs.append(ToolExecutionLog(
+                        tool_name=tool_name, arguments=tool_args, summary=summary, status=status,
+                    ))
+                    continue
+
                 status = "success"
                 if tool_result.get("order_confirmation_guardrail_active"):
                     order_guardrail_active = True
@@ -729,10 +794,43 @@ class VoiceOrchestrator:
                     }
                 )
 
+                if (configured_demo and cards and tool_name in ("search_products", "search_multiple_products")
+                        and not pending_calls and len(tools_invoked) < MAX_TOOL_CALLS_PER_TURN):
+                    # Search and update are dependent calls: the model needs the search result
+                    # before it can select the correct variant. Only offer a cart update here.
+                    update_tools = [tool for tool in tools if tool["function"]["name"] == "update_cart"]
+                    try:
+                        selection = await sarvam_client.chat_completion(
+                            messages=messages, tools=update_tools, tool_choice="auto",
+                            max_tokens=256, model=settings.SARVAM_LLM_MODEL,
+                        )
+                    except Exception as exc:
+                        logger.warning("Demo product selection failed: %s", type(exc).__name__)
+                        break
+                    selected = (selection.get("choices") or [{}])[0].get("message") or {}
+                    pending_calls.extend(call for call in (selected.get("tool_calls") or [])[:1]
+                                         if call.get("function", {}).get("name") == "update_cart")
+
             if checkout_reply is not None:
                 final_content = checkout_reply
             elif cart_replies:
                 final_content = " ".join(cart_replies)
+            elif configured_demo and tools_invoked == ["view_cart"]:
+                cart = await load_cart()
+                items = ", ".join(f"{item.quantity} of {item.name}" for item in cart.items)
+                final_content = f"Your demo cart contains {items}. The subtotal is ₹{cart.subtotal:g}." if items else (
+                    "Your demo cart is empty."
+                )
+            elif configured_demo and any(t in ("search_products", "search_multiple_products") for t in tools_invoked):
+                if suggested_products:
+                    choices = " or ".join(f"{p.name} ({p.pack_size})" for p in suggested_products[:2])
+                    question = (
+                        "Would you like me to add it?" if len(suggested_products) == 1
+                        else "Which would you like?"
+                    )
+                    final_content = f"I found {choices}. {question}"
+                else:
+                    final_content = "I couldn’t find that item in the demo shop. Would you like something else?"
             else:
                 # Re-invoke 105B with tool execution results to generate elder-friendly spoken text
                 try:
@@ -757,7 +855,12 @@ class VoiceOrchestrator:
                 async with state.checkout_lock:
                     if state.reviewed_order is pending_review:
                         state.reviewed_order = None
-            final_content = msg.get("content") or "How can I help with your groceries today?"
+            if configured_demo:
+                final_content = demo_prompts.get(
+                    (msg.get("content") or "").strip(), "I haven’t changed your cart. Which item would you like?"
+                )
+            else:
+                final_content = msg.get("content") or "How can I help with your groceries today?"
 
         if (
             review_checkout and action_type == "cart_updated"
@@ -837,6 +940,7 @@ class VoiceOrchestrator:
             payment_link=payment_link,
             order_id=order_id,
             reviewed_cart=reviewed_cart,
+            updated_cart=updated_cart,
             demo_order=demo_order,
         )
 

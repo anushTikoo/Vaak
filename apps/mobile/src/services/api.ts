@@ -103,6 +103,7 @@ export interface ChatResponse {
   detected_language?: string;
   audio_base64?: string | null;
   order_guardrail_active?: boolean;
+  updated_cart?: CartData | null;
   reviewed_cart?: CartData | null;
   demo_order?: CheckoutResponse | null;
   tools_invoked?: string[];

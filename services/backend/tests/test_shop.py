@@ -72,7 +72,8 @@ async def test_sarvam_key_prompts_for_shop_and_uses_real_chat_transport_for_demo
     assert (await client.post(SHOP, json={"shop": "demo"})).json()["shop"] == "demo"
     assert (await client.get(CART)).json()["total_items"] == 3
     assert (await client.post(CHAT, json={"message": "Add eggs", "generate_audio": False})).status_code == 200
-    assert len(provider_calls) == 2
+    # The cart tool supplies the confirmation directly from the persisted basket.
+    assert len(provider_calls) == 1
     assert (await client.get(CART)).json()["total_items"] == 5
     assert (await client.get(SHOP)).json()["shop"] == "demo"
 
