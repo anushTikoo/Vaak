@@ -3,7 +3,7 @@ import hashlib
 import secrets
 import time
 from dataclasses import dataclass
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -32,7 +32,7 @@ def _generate_code_challenge(code_verifier: str) -> str:
     return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
 
-def _authorization_url(request: Request) -> str:
+def _prepare_login(request: Request) -> tuple[str, str, PendingLogin]:
     visitor = visitor_id.get()
     if not sarvam_client.is_configured or not settings.ZEPTO_CLIENT_ID or not visitor:
         raise HTTPException(409, "Zepto sign-in is unavailable.")
@@ -44,7 +44,7 @@ def _authorization_url(request: Request) -> str:
 
     verifier = secrets.token_urlsafe(64)
     state = secrets.token_urlsafe(32)
-    _ACTIVE_PKCE_SESSIONS[state] = PendingLogin(
+    pending = PendingLogin(
         visitor, verifier, now + 600, "X-Vaak-Visitor" in request.headers,
     )
     params = urlencode({
@@ -56,17 +56,48 @@ def _authorization_url(request: Request) -> str:
         "code_challenge_method": "S256",
         "state": state,
     })
-    return f"https://auth.zepto.co.in/authorize?{params}"
+    return f"https://auth.zepto.co.in/authorize?{params}", state, pending
+
+
+async def _check_authorization_url(url: str) -> None:
+    unavailable = "Could not check Zepto sign-in. Try again in a moment."
+    try:
+        async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
+            response = await client.get(url)
+    except httpx.RequestError as exc:
+        raise HTTPException(502, unavailable) from exc
+
+    if response.is_success:
+        return
+
+    location = response.headers.get("location")
+    if response.is_redirect and location:
+        target = urlsplit(urljoin(url, location))
+        params = parse_qs(target.query)
+        if target.scheme == "https" and target.netloc == "auth.zepto.co.in":
+            if target.path == "/error" and params.get("message") == ["domain_not_whitelisted"]:
+                raise HTTPException(
+                    403, "Zepto hasn’t approved this website yet. Sign-in will be available once it does.",
+                )
+            if target.path != "/error" and "error" not in params:
+                return
+
+    raise HTTPException(502, unavailable)
 
 
 @router.get("/login")
 async def zepto_login(request: Request):
-    return RedirectResponse(_authorization_url(request))
+    url, state, pending = _prepare_login(request)
+    _ACTIVE_PKCE_SESSIONS[state] = pending
+    return RedirectResponse(url)
 
 
 @router.post("/login")
 async def start_zepto_login(request: Request):
-    return {"url": _authorization_url(request)}
+    url, state, pending = _prepare_login(request)
+    await _check_authorization_url(url)
+    _ACTIVE_PKCE_SESSIONS[state] = pending
+    return {"url": url}
 
 
 @router.get("/callback", response_class=HTMLResponse)
