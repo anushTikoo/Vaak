@@ -1,12 +1,12 @@
 <div align="center">
 
-<img src="apps/mobile/assets/images/icon.png" alt="Vaak Logo" width="88" height="88" />
+<img src="apps/mobile/assets/images/favicon.jpeg" alt="Vaak Logo" width="88" height="88" />
 
 # Vaak (वाक्)
 
-### Voice-First AI Shopping Assistant for India
+### Voice-First AI Quick-Commerce Assistant Built for Elderly Shoppers
 
-Speak naturally in Indian English, Hindi, or 10 regional Indic languages to search groceries, manage your cart, and check out via **Zepto** — with mandatory visual review before every order.
+Vaak makes quick commerce effortless for elderly users and Indian families. Instead of navigating dense menus, tiny buttons, or complex checkout screens, users speak naturally in Indian English, Hindi, or 10 regional Indic languages to search groceries, review their cart visually, and place orders via **Zepto**.
 
 [![Expo SDK 58](https://img.shields.io/badge/Expo-SDK%2058-000020?style=flat-square&logo=expo&logoColor=white)](apps/mobile/package.json)
 [![React Native 0.88](https://img.shields.io/badge/React%20Native-0.88-61DAFB?style=flat-square&logo=react&logoColor=black)](apps/mobile/package.json)
@@ -15,22 +15,25 @@ Speak naturally in Indian English, Hindi, or 10 regional Indic languages to sear
 [![Zepto MCP](https://img.shields.io/badge/Commerce-Zepto%20MCP-7C3AED?style=flat-square)](docs/INTEGRATIONS.md)
 [![Docker Compose](https://img.shields.io/badge/Docker-Compose%20Ready-2496ED?style=flat-square&logo=docker&logoColor=white)](docker-compose.yml)
 
-[Quick Start](#-quick-start) · [Choose Your Mode](#-choose-your-mode) · [60-Second Walkthrough](#-interactive-60-second-walkthrough) · [Architecture](#-architecture) · [Developer Mode](#-developer-mode--zepto-mcp-console) · [API Explorer](#-api-explorer) · [Docs](#-documentation)
+[Built for Elderly Shoppers](#built-for-elderly-shoppers) · [Choose Your Mode](#choose-your-mode) · [Quick Start](#quick-start) · [Environment Variables](#environment-variables-and-api-keys) · [60-Second Walkthrough](#interactive-60-second-walkthrough) · [Architecture](#architecture) · [API Explorer](#api-explorer) · [Documentation](#documentation)
 
 </div>
 
 ---
 
-## Why Vaak?
+## Built for Elderly Shoppers
 
-- **Voice-First, Not Voice-Only** — Speak naturally while the UI renders product cards, pack sizes, unit prices, and live cart totals for visual review.
-- **Multilingual Indic Intelligence** — Powered by Sarvam AI (`saaras:v4` STT, `sarvam-105b-conversations` LLM, `bulbul:v4-flash` TTS) across Indian English and 10 Indic languages.
-- **Deterministic Backend Guardrails** — The LLM extracts intent and calls tools (capped at 2 tool calls per turn); FastAPI deterministically validates cart math, pricing, and checkout state.
+Quick-commerce apps are often overwhelming for older adults due to small text, crowded product grids, rapid promotions, and multi-step checkouts. **Vaak** removes that friction:
+
+- **Patient, Jargon-Free Voice Companion** — Speaks warmly and concisely (1–2 short sentences at a time) in Indian English, Hindi, or regional Indic languages via Sarvam AI (`saaras:v4` STT, `sarvam-105b-conversations` LLM, `bulbul:v4-flash` TTS), without technical jargon.
+- **Calm, Accessible Shopper Interface** — Uses high-legibility `Atkinson Hyperlegible Next` typography, a high-contrast paper-and-ink palette, reduced-motion support, and a clean single-focus microphone view by default (advanced developer tabs stay hidden unless toggled on).
+- **Voice-First, Not Voice-Only** — Every spoken action is paired with visual product cards, pack sizes, unit prices, and live cart totals so elders can verify items before paying.
+- **Deterministic Backend Guardrails** — The LLM extracts intent and issues structured tool calls (capped at 2 per turn); FastAPI deterministically validates cart math, pricing, and checkout state.
 - **Zero-Key Demo Out of the Box** — No API keys? Run Docker Compose and test the full 3-turn voice shopping and checkout flow locally with offline Piper / eSpeak NG speech.
 
 ---
 
-## 🧭 Choose Your Mode
+## Choose Your Mode
 
 Vaak adapts automatically based on your environment variables and shop selection in the app:
 
@@ -45,7 +48,7 @@ Vaak adapts automatically based on your environment variables and shop selection
 
 ---
 
-## 🚀 Quick Start
+## Quick Start
 
 Expand the setup path that matches how you want to run Vaak:
 
@@ -155,7 +158,50 @@ See [docs/SETUP.md](docs/SETUP.md) for full Android Studio, SDK, emulator, and U
 
 ---
 
-## 🎙️ Interactive 60-Second Walkthrough
+## Environment Variables and API Keys
+
+Docker Compose resolves variables in priority order: **shell environment -> root `.env` -> `services/backend/.env`**. Direct local FastAPI runs read `services/backend/.env`.
+
+<details>
+<summary><strong>View all Backend, Docker, and Client Environment Variables</strong></summary>
+
+### API Keys & Authentication
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `SARVAM_API_KEY` | Optional | `""` | Sarvam AI API key. Leave empty for Scripted Demo Mode; set it to enable real Indic STT/TTS/LLM and Zepto live mode. |
+| `ZEPTO_CLIENT_ID` | Optional | `576d1696ca6ecbf3f9eb0db780546d50` | Public Zepto PKCE OAuth client ID. Override only if using your own registered client. |
+| `ZEPTO_REDIRECT_URI` | Optional | `http://localhost:8000/api/v1/auth/zepto/callback` | Exact OAuth callback URL registered for `ZEPTO_CLIENT_ID`. |
+| `ZEPTO_CLIENT_SECRET` | Optional | `""` | Optional client secret (not required by the default public PKCE client). |
+
+### Backend Service & Integrations (`services/backend/.env`)
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `ENVIRONMENT` | `development` | Runtime environment (`development` / `production`). |
+| `DEBUG` | `true` | FastAPI debug flag (`false` in Docker Compose). |
+| `HOST` | `0.0.0.0` | Bind host for Uvicorn. |
+| `PORT` | `8000` | Bind port for Uvicorn. |
+| `CORS_ORIGINS` | `http://localhost:8081,http://localhost:19006,exp://localhost:8081,*` | Comma-separated allowed CORS origins. |
+| `SARVAM_STT_ENDPOINT` | `wss://api.sarvam.ai/speech-to-text-realtime/ws` | Sarvam Speech-to-Text endpoint. |
+| `SARVAM_TTS_ENDPOINT` | `wss://api.sarvam.ai/text-to-speech/ws` | Sarvam Text-to-Speech endpoint. |
+| `SARVAM_LLM_MODEL` | `sarvam-105b-conversations` | Conversational LLM model identifier. |
+| `ZEPTO_MCP_ENDPOINT` | `https://mcp.zepto.co.in/mcp` | Hosted Zepto MCP endpoint. |
+| `VISITOR_DB_PATH` | `var/visitors.sqlite3` | Path to SQLite file storing visitor sessions, demo carts, and OAuth tokens (`/app/var/visitors.sqlite3` in Docker). |
+| `DATABASE_URL` | `""` | Optional PostgreSQL URL reserved for future Neon/Hyperdrive deployment. |
+
+### Web & Mobile Client (`apps/mobile`)
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `EXPO_PUBLIC_API_URL` | `""` | Explicit backend base URL override for Expo builds (auto-detects `localhost:8000` on web or Metro LAN IP on mobile if unset). |
+| `EXPO_PUBLIC_SAME_ORIGIN` | `false` | Set to `true` (used in `docker/web.Dockerfile`) so web requests use same-origin `/api/*` via Nginx. |
+
+</details>
+
+---
+
+## Interactive 60-Second Walkthrough
 
 Try a complete voice shopping journey right after opening Vaak. Click each turn below to see what to say, how Vaak responds, and what runs under the hood:
 
@@ -214,7 +260,7 @@ Vaak maps automatic or explicit language codes to regional Sarvam `bulbul:v4-fla
 
 ---
 
-## 🏗️ Architecture
+## Architecture
 
 ### System Topology
 
@@ -265,7 +311,7 @@ sequenceDiagram
 
 ---
 
-## 🛠️ Developer Mode & Zepto MCP Console
+## Developer Mode and Zepto MCP Console
 
 The app includes a built-in **Developer Mode** switch in the **top-right corner** of the header:
 
@@ -283,7 +329,7 @@ The app includes a built-in **Developer Mode** switch in the **top-right corner*
 
 ---
 
-## 🔌 API Explorer
+## API Explorer
 
 When running the backend directly (`npm run backend`), explore and test every endpoint interactively at **[http://localhost:8000/docs](http://localhost:8000/docs)** (Swagger UI) or **[http://localhost:8000/redoc](http://localhost:8000/redoc)**.
 
@@ -327,7 +373,7 @@ curl -s http://localhost:3000/api/v1/cart
 
 ---
 
-## 📦 Monorepo Layout & Commands
+## Monorepo Layout and Commands
 
 ```text
 vaak/
@@ -372,7 +418,7 @@ vaak/
 
 ---
 
-## ❓ Troubleshooting & FAQ
+## Troubleshooting and FAQ
 
 <details>
 <summary><strong>Why is "Connect to Zepto" disabled in the Shop Picker?</strong></summary>
@@ -404,12 +450,12 @@ The backend inspects uploaded audio (`src/utils/audio_validator.py`) before call
 
 ---
 
-## 📚 Documentation
+## Documentation
 
-| Guide | What's Inside |
-| --- | --- |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | High-level design, core tenets, credential isolation, directory layout |
-| [docs/API.md](docs/API.md) | Endpoint contracts, request/response schemas for voice, chat, cart, orders |
-| [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) | Sarvam AI models, Zepto MCP OAuth, cart sync notes, Neon + Hyperdrive |
-| [docs/SETUP.md](docs/SETUP.md) | Android Studio, Java/SDK paths, emulator & USB debugging setup |
-| [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Cloudflare Python Workers, Wrangler secrets, Neon PostgreSQL + Hyperdrive |
+| Guide | What's Inside | Status vs. Current Code |
+| --- | --- | --- |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | High-level design, core tenets, credential isolation, directory layout | Needs refresh (lists old `apps/mobile/app/` paths & Neon/Postgres instead of `apps/mobile/src/app/` & SQLite) |
+| [docs/API.md](docs/API.md) | Endpoint contracts and sample payloads | Partially outdated (missing `/shop`, `/auth/zepto/*`, `/cart/checkout`, `/zepto/mcp/*`, `/voice/tts`, `/chat/history`) |
+| [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) | Sarvam AI models, Zepto MCP, database notes | Partially outdated (Zepto uses PKCE OAuth + SQLite today, not OTP/Postgres) |
+| [docs/SETUP.md](docs/SETUP.md) | Android Studio, Java/SDK paths, emulator & USB debugging setup | Up to date for Fedora Linux KDE + Android |
+| [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Cloudflare Python Workers, Wrangler secrets, Neon PostgreSQL + Hyperdrive | Future deployment spec (deferred; notes `ZEPTO_CLIENT_SECRET` though public PKCE client is used) |
