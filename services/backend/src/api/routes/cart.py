@@ -16,7 +16,7 @@ from src.schemas.cart import (
     CheckoutResponse,
     UpdateCartItemRequest,
 )
-from src.services.zepto.client import current_zepto
+from src.services.zepto.client import current_zepto, product_variant_id, store_product_id
 
 logger = logging.getLogger("vaak")
 
@@ -55,11 +55,15 @@ def _parse_zepto_cart(tool_result: dict[str, Any]) -> Cart:
     """Parse Zepto MCP view_cart tool output into canonical Cart schema."""
     resp_payload = tool_result.get("response") or tool_result
     structured = resp_payload.get("structuredContent") or {}
-    items_raw = structured.get("items") or resp_payload.get("items") or []
+    items_raw = structured.get("items", resp_payload.get("items"))
+    if not isinstance(items_raw, list):
+        if structured.get("isEmpty") is True:
+            return Cart()
+        raise ValueError("Zepto returned no cart items list.")
 
     cart_items: list[CartItem] = []
     for it in items_raw:
-        pid = str(it.get("productVariantId") or it.get("id") or it.get("product_id") or "")
+        pid = product_variant_id(it)
         name = it.get("name", "Product")
         qty = int(it.get("quantity", 1))
         raw_price = float(it.get("price") or it.get("unit_price") or 0.0)
@@ -84,6 +88,7 @@ def _parse_zepto_cart(tool_result: dict[str, Any]) -> Cart:
                 unit_price=unit_price,
                 image_url=it.get("imageUrl") or it.get("image_url"),
                 pack_size=it.get("packSize") or it.get("pack_size"),
+                store_product_id=store_product_id(it) or None,
             )
         )
     return Cart(items=cart_items)
@@ -126,6 +131,35 @@ async def load_cart(refresh: bool = False, *, allow_cached_on_error: bool = True
     return _demo_cart()
 
 
+async def apply_live_cart_update(
+    arguments: dict[str, Any], tool_name: str = "update_cart",
+) -> tuple[Cart, list[CartItem]]:
+    """Apply an exact product update and verify it against the refreshed Zepto cart."""
+    zepto = current_zepto()
+    async with zepto.cart_update_lock:
+        try:
+            result = await zepto.call_tool(tool_name, arguments)
+        finally:
+            invalidate_cart_cache()
+        if result.get("status") != "success":
+            raise HTTPException(502, "I couldn’t update that item on Zepto. Please check your cart.")
+        cart = await load_cart(refresh=True, allow_cached_on_error=False)
+    expected = result["raw_rpc_request"]["params"]["arguments"]["cartItems"]
+    items_by_variant = {item.product_id: item for item in cart.items}
+    confirmed = []
+    for change in expected:
+        item = items_by_variant.get(change["productVariantId"])
+        if change["quantity"] == 0 and item is None:
+            continue
+        if (
+            item is None or item.quantity != change["quantity"]
+            or (item.store_product_id and item.store_product_id != change["storeProductId"])
+        ):
+            raise HTTPException(502, "Zepto didn’t confirm the requested change. Please check your cart.")
+        confirmed.append(item)
+    return cart, confirmed
+
+
 @router.post("/items", response_model=Cart, status_code=status.HTTP_201_CREATED)
 async def add_item_to_cart(item_in: AddCartItemRequest):
     """Add a product to the cart or increase quantity if already present."""
@@ -137,12 +171,10 @@ async def add_item_to_cart(item_in: AddCartItemRequest):
                 target_qty = existing.quantity + item_in.quantity
                 break
 
-        await current_zepto().call_tool(
-            "update_cart",
+        cart, _ = await apply_live_cart_update(
             {"productVariantId": item_in.product_id, "quantity": target_qty},
         )
-        invalidate_cart_cache()
-        return await get_cart(refresh=True)
+        return cart
 
     def add(cart: Cart) -> None:
         for item in cart.items:
@@ -168,12 +200,10 @@ async def update_cart_item(item_id: UUID, update_in: UpdateCartItemRequest):
         if not matching_pid:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cart item not found")
 
-        await current_zepto().call_tool(
-            "update_cart",
+        cart, _ = await apply_live_cart_update(
             {"productVariantId": matching_pid, "quantity": update_in.quantity},
         )
-        invalidate_cart_cache()
-        return await get_cart(refresh=True)
+        return cart
 
     def update(cart: Cart) -> None:
         for item in cart.items:
@@ -191,24 +221,6 @@ async def update_cart_item(item_id: UUID, update_in: UpdateCartItemRequest):
 @router.delete("/items/{item_id}", response_model=Cart)
 async def remove_cart_item(item_id: UUID):
     """Remove a specific item from the cart."""
-    if current_zepto().is_authenticated:
-        current_cart = await get_cart(refresh=False)
-        matching_pid = None
-        for it in current_cart.items:
-            if it.id == item_id or it.product_id == str(item_id):
-                matching_pid = it.product_id
-                break
-
-        if not matching_pid:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cart item not found")
-
-        await current_zepto().call_tool(
-            "update_cart",
-            {"productVariantId": matching_pid, "quantity": 0},
-        )
-        invalidate_cart_cache()
-        return await get_cart(refresh=True)
-
     return await update_cart_item(item_id, UpdateCartItemRequest(quantity=0))
 
 

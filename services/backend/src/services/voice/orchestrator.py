@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 
-from src.api.routes.cart import checkout_cart, invalidate_cart_cache, load_cart
+from src.api.routes.cart import apply_live_cart_update, checkout_cart, invalidate_cart_cache, load_cart
 from src.core.config import settings
 from src.core.errors import VaakException
 from src.core.logging import logger
@@ -17,7 +17,7 @@ from src.core.visitors import cash_on_delivery_enabled, visitor_id, visitor_shop
 from src.schemas.cart import Cart, CheckoutRequest, CheckoutResponse
 from src.schemas.chat import ChatMessageResponse, ProductCard, ToolExecutionLog
 from src.services.sarvam.client import DEMO_VOICE_PHRASES, sarvam_client
-from src.services.zepto.client import current_zepto
+from src.services.zepto.client import CART_UPDATE_TOOLS, current_zepto, product_variant_id
 
 VAAK_105B_SYSTEM_PROMPT = """You are Vaak (वाक्), a loving, patient, and respectful AI grocery shopping
 assistant designed especially for Indian families and older adults (elders/senior citizens).
@@ -93,6 +93,8 @@ CRITICAL INSTRUCTIONS & OPERATING RULES:
   Never add all search results to the cart.
 - Select only the specific single item discussed in previous turns unless the user explicitly requested
   multiple different products or explicitly said "add all".
+- Use the variant ID shown next to the exact product and pack size. Search first when the item
+  has not been identified. Never guess an ID or substitute a different item.
 """
 
 # Maximum tool calls permitted per conversational turn to strictly avoid bombarding Zepto MCP
@@ -176,7 +178,7 @@ def extract_product_cards(tool_name: str, tool_response: dict[str, Any]) -> list
                 price_val = round(price_val / 100.0, 2)
             cards.append(
                 ProductCard(
-                    product_id=str(p.get("id") or p.get("productVariantId") or p.get("product_id") or ""),
+                    product_id=product_variant_id(p),
                     name=p.get("name", "Product"),
                     price=price_val,
                     pack_size=p.get("packSize") or p.get("unit"),
@@ -192,7 +194,7 @@ def extract_product_cards(tool_name: str, tool_response: dict[str, Any]) -> list
                     price_val = round(price_val / 100.0, 2)
                 cards.append(
                     ProductCard(
-                        product_id=str(p.get("id") or p.get("productVariantId") or p.get("product_id") or ""),
+                        product_id=product_variant_id(p),
                         name=p.get("name", "Product"),
                         price=price_val,
                         pack_size=p.get("packSize") or p.get("unit"),
@@ -207,7 +209,7 @@ def extract_product_cards(tool_name: str, tool_response: dict[str, Any]) -> list
                 price_val = round(price_val / 100.0, 2)
             cards.append(
                 ProductCard(
-                    product_id=str(item.get("productVariantId") or item.get("id") or item.get("product_id") or ""),
+                    product_id=product_variant_id(item),
                     name=item.get("name", "Product"),
                     price=price_val,
                     pack_size=item.get("packSize") or item.get("pack_size"),
@@ -219,7 +221,7 @@ def extract_product_cards(tool_name: str, tool_response: dict[str, Any]) -> list
         for item in tool_response["items"]:
             cards.append(
                 ProductCard(
-                    product_id=str(item.get("product_id") or item.get("id") or ""),
+                    product_id=product_variant_id(item),
                     name=item.get("name", "Product"),
                     price=float(item.get("price") or item.get("unit_price") or 0.0),
                     pack_size=item.get("pack_size"),
@@ -245,8 +247,7 @@ class SessionDialogueState:
     rolling_summary: str = ""
     last_turn_user: str | None = None
     last_turn_assistant: str | None = None
-    last_referenced_product_ids: list[str] = field(default_factory=list)
-    last_referenced_product_names: list[str] = field(default_factory=list)
+    recent_products: dict[str, ProductCard] = field(default_factory=dict)
     turns: list[dict[str, str]] = field(default_factory=list)
     session_language: str = "en-IN"
     reviewed_order: ReviewedOrder | None = None
@@ -284,8 +285,7 @@ class VoiceOrchestrator:
         session_id: UUID | str,
         user_text: str,
         assistant_text: str,
-        product_ids: list[str] | None = None,
-        product_names: list[str] | None = None,
+        products: list[ProductCard] | None = None,
     ) -> None:
         """Record a conversation turn and update rolling dialogue state."""
         sid_str = self._session_key(session_id)
@@ -321,17 +321,12 @@ class VoiceOrchestrator:
         state.last_turn_assistant = assistant_text
 
         # Track referenced product IDs and names
-        if product_ids:
-            for pid in product_ids:
-                if pid and pid not in state.last_referenced_product_ids:
-                    state.last_referenced_product_ids.append(str(pid))
-            state.last_referenced_product_ids = state.last_referenced_product_ids[-10:]
-
-        if product_names:
-            for pname in product_names:
-                if pname and pname not in state.last_referenced_product_names:
-                    state.last_referenced_product_names.append(str(pname))
-            state.last_referenced_product_names = state.last_referenced_product_names[-10:]
+        if products:
+            presented = {product.product_id: product for product in products if product.product_id}
+            recent = presented | {
+                key: product for key, product in state.recent_products.items() if key not in presented
+            }
+            state.recent_products = dict(list(recent.items())[:10])
 
         # Maintain recent turns list for history API inspection
         state.turns.append({"role": "user", "content": user_text})
@@ -447,12 +442,16 @@ class VoiceOrchestrator:
             context_notes.append("The shopper has heard an order review and their approval is pending.")
         if state.rolling_summary:
             context_notes.append(f"Past session summary: {state.rolling_summary}")
-        if state.last_referenced_product_names:
-            recent_names = ", ".join(state.last_referenced_product_names[:5])
-            context_notes.append(f"Recently presented/discussed products: {recent_names}")
-        if state.last_referenced_product_ids:
-            recent_ids = ", ".join(state.last_referenced_product_ids[:5])
-            context_notes.append(f"Recent product IDs discussed: {recent_ids}")
+        if state.recent_products:
+            recent = list(state.recent_products.items())[:5]
+            if is_live:
+                matched_products = "\n".join(
+                    f"- {product.name} [{variant}]" + (f", pack size {product.pack_size}" if product.pack_size else "")
+                    for variant, product in recent
+                )
+                context_notes.append(f"Recently presented products with their exact variant IDs:\n{matched_products}")
+            else:
+                context_notes.append("Recent product IDs discussed: " + ", ".join(variant for variant, _ in recent))
 
         if context_notes:
             system_content += "\n\nSESSION CONTEXT:\n" + "\n".join(context_notes)
@@ -476,6 +475,7 @@ class VoiceOrchestrator:
         payment_link: str | None = None
         order_id: str | None = None
         checkout_reply: str | None = None
+        cart_replies: list[str] = []
         reviewed_cart: Cart | None = None
         demo_order: CheckoutResponse | None = None
 
@@ -545,7 +545,9 @@ class VoiceOrchestrator:
                 raw_args = func.get("arguments", "{}")
                 try:
                     tool_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                except Exception:
+                except (TypeError, ValueError):
+                    tool_args = {}
+                if not isinstance(tool_args, dict):
                     tool_args = {}
 
                 tools_invoked.append(tool_name)
@@ -621,6 +623,28 @@ class VoiceOrchestrator:
                         checkout_reply = order.message
                     tool_logs.append(ToolExecutionLog(tool_name=tool_name, summary=checkout_reply))
                     break
+
+                if is_live and tool_name in CART_UPDATE_TOOLS:
+                    try:
+                        _, confirmed = await apply_live_cart_update(tool_args, tool_name)
+                    except HTTPException as exc:
+                        summary, status = str(exc.detail), "error"
+                    else:
+                        action_type = "cart_updated"
+                        if confirmed:
+                            items = ", ".join(
+                                item.name if item.quantity == 1 else f"{item.quantity} of {item.name}"
+                                for item in confirmed
+                            )
+                            summary = f"Your Zepto cart now has {items}."
+                        else:
+                            summary = "I removed the item from your Zepto cart."
+                        status = "success"
+                    cart_replies.append(summary)
+                    tool_logs.append(ToolExecutionLog(
+                        tool_name=tool_name, arguments=tool_args, summary=summary, status=status,
+                    ))
+                    continue
 
                 if tool_name in PROVIDER_CHECKOUT_TOOLS and tool_name not in ("create_order", "confirm_order_cod"):
                     tool_result = {"status": "error", "message": "Use checkout_order for voice checkout."}
@@ -707,6 +731,8 @@ class VoiceOrchestrator:
 
             if checkout_reply is not None:
                 final_content = checkout_reply
+            elif cart_replies:
+                final_content = " ".join(cart_replies)
             else:
                 # Re-invoke 105B with tool execution results to generate elder-friendly spoken text
                 try:
@@ -789,15 +815,12 @@ class VoiceOrchestrator:
                 seen_pids.add(p.product_id)
                 deduped_products.append(p)
 
-        referenced_pids = [p.product_id for p in deduped_products]
-        referenced_names = [p.name for p in deduped_products]
         # Record latest conversational turn into in-memory session dialogue state
         self.append_session_turn(
             session_uuid,
             user_message,
             clean_reply_text,
-            product_ids=referenced_pids,
-            product_names=referenced_names,
+            products=deduped_products,
         )
 
         return ChatMessageResponse(
@@ -908,8 +931,7 @@ class VoiceOrchestrator:
             session_uuid,
             user_message,
             reply,
-            product_ids=[p.product_id for p in cards],
-            product_names=[p.name for p in cards],
+            products=cards,
         )
 
         mock_logs = [
@@ -978,8 +1000,7 @@ class VoiceOrchestrator:
             session_uuid,
             user_message,
             reply,
-            product_ids=[p.product_id for p in cards],
-            product_names=[p.name for p in cards],
+            products=cards,
         )
 
         fallback_logs = [

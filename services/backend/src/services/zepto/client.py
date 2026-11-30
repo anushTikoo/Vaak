@@ -14,6 +14,19 @@ from src.core.visitors import cash_on_delivery_enabled, refresh_zepto, sandbox_c
 from src.schemas.cart import Cart, CartItem
 from src.services.sarvam.client import sarvam_client
 
+CART_UPDATE_TOOLS = frozenset({"update_cart", "add_to_cart", "remove_from_cart"})
+
+
+def product_variant_id(product: dict[str, Any]) -> str:
+    return str(
+        product.get("productVariantId") or product.get("variantId") or product.get("product_variant_id")
+        or product.get("product_id") or product.get("id") or ""
+    )
+
+
+def store_product_id(product: dict[str, Any]) -> str:
+    return str(product.get("storeProductId") or product.get("store_product_id") or "")
+
 
 def _is_truthy(val: Any) -> bool:
     """Safely check if a value is truthy, correctly parsing strings like 'false', '0', etc."""
@@ -337,7 +350,9 @@ class ZeptoMCPClient:
         self.order_confirmation_guardrail_enabled: bool = True
 
         self._refresh_lock = asyncio.Lock()
+        self.cart_update_lock = asyncio.Lock()
         self.cart_cache: dict[str, Any] = {"cart": None, "timestamp": 0.0}
+        self._store_products: OrderedDict[tuple[str | None, str], str] = OrderedDict()
 
     @property
     def is_authenticated(self) -> bool:
@@ -354,6 +369,7 @@ class ZeptoMCPClient:
         self.session_id = None
         self.selected_address_id = None
         self.selected_store_id = None
+        self._store_products.clear()
         logger.info("Zepto MCP tokens cleared")
 
     def get_tool_definitions(self) -> list[dict[str, Any]]:
@@ -506,38 +522,6 @@ class ZeptoMCPClient:
                 lng = 72.8552
             return "get_location_serviceability", {"latitude": float(lat), "longitude": float(lng)}
 
-        if name in ("update_cart", "add_to_cart", "remove_from_cart"):
-            if "cartItems" in args:
-                cart_items = args["cartItems"]
-            else:
-                pvid = (
-                    args.get("product_variant_id")
-                    or args.get("productVariantId")
-                    or args.get("product_id")
-                    or args.get("item_id")
-                )
-                if not pvid or str(pvid).startswith("z_"):
-                    pvid = "23037033-b0ab-4109-82b6-30f3a2a2cf84"
-
-                spid = (
-                    args.get("store_product_id") or args.get("storeProductId") or "40d390a2-4c76-59b8-bd4d-8251dd165eca"
-                )
-                qty = 0 if name == "remove_from_cart" else int(args.get("quantity", 1))
-                cart_items = [
-                    {
-                        "productVariantId": str(pvid),
-                        "storeProductId": str(spid),
-                        "quantity": qty,
-                    }
-                ]
-
-            device_id = args.get("deviceId") or self.device_id
-            return "update_cart", {
-                "deviceId": device_id,
-                "cartItems": cart_items,
-                "replaceCart": bool(args.get("replaceCart", False)),
-            }
-
         if name in ("get_cart", "cart"):
             return "view_cart", {}
 
@@ -602,6 +586,60 @@ class ZeptoMCPClient:
             return "view_cart", {}
 
         return name, args
+
+    def _remember_store_products(self, payload: dict[str, Any]) -> None:
+        # Store IDs are scoped to the active dark store and authenticated client.
+        variant = product_variant_id(payload)
+        store_product = store_product_id(payload)
+        if variant and store_product:
+            key = (self.selected_store_id, variant)
+            self._store_products[key] = store_product
+            self._store_products.move_to_end(key)
+            if len(self._store_products) > 512:
+                self._store_products.popitem(last=False)
+
+        for key in ("structuredContent", "product", "products", "items", "sections"):
+            children = payload.get(key)
+            if isinstance(children, dict):
+                self._remember_store_products(children)
+            elif isinstance(children, list):
+                for child in children:
+                    if isinstance(child, dict):
+                        self._remember_store_products(child)
+
+    async def _live_cart_arguments(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        items = args.get("cartItems", [args])
+        if not isinstance(items, list) or not items or any(not isinstance(item, dict) for item in items):
+            raise ValueError("Zepto cart updates require at least one valid item.")
+
+        store = self.selected_store_id
+        selected = {}
+        for item in items:
+            variant = product_variant_id(item) or str(item.get("item_id") or "")
+            if not variant or variant.startswith("z_") or variant in selected:
+                raise ValueError("Could not identify the Zepto item to update.")
+            quantity = 0 if name == "remove_from_cart" else item.get("quantity", 1)
+            if type(quantity) is not int or quantity < 0:
+                raise ValueError("Zepto cart quantities must be whole numbers of zero or more.")
+            key = (store, variant)
+            if key not in self._store_products and self.is_authenticated:
+                await self.call_tool("get_product_details", {"product_variant_id": variant})
+            store_product = self._store_products.get(key)
+            supplied_store_product = store_product_id(item)
+            if not store_product or (supplied_store_product and supplied_store_product != store_product):
+                raise ValueError("Could not verify the selected item with Zepto.")
+            selected[variant] = {
+                "productVariantId": variant, "storeProductId": store_product, "quantity": quantity,
+            }
+
+        if self.selected_store_id != store:
+            raise ValueError("The active Zepto store changed while verifying the item.")
+
+        return {
+            "deviceId": args.get("deviceId") or self.device_id,
+            "cartItems": list(selected.values()),
+            "replaceCart": _is_truthy(args.get("replaceCart", False)),
+        }
 
     async def ping_upstream(self) -> dict[str, Any]:
         """Ping the live Zepto MCP server endpoint to verify network reachability."""
@@ -671,8 +709,9 @@ class ZeptoMCPClient:
         orig_args = dict(arguments or {})
         args = dict(orig_args)
 
-        target_name, target_args = self._resolve_tool_mapping(name, args)
         live_request = self.is_authenticated or (force_upstream and not visitor_id.get())
+        live_cart_update = live_request and name in CART_UPDATE_TOOLS
+        target_name, target_args = ("update_cart", {}) if live_cart_update else self._resolve_tool_mapping(name, args)
         is_cod_confirmation = target_name == "create_order" and target_args.get("confirmOrder")
         is_online_confirmation = target_name == "create_online_payment_order" and target_args.get("confirmOrder")
         block_cod = is_cod_confirmation and (
@@ -738,6 +777,8 @@ class ZeptoMCPClient:
                             session_id = await self._ensure_session(http_client)
                             headers["Mcp-Session-Id"] = session_id
                         except Exception as sess_err:
+                            if live_cart_update:
+                                raise
                             logger.warning(f"Could not establish MCP session: {sess_err}")
 
                     if target_name == "create_order":
@@ -747,6 +788,9 @@ class ZeptoMCPClient:
                         else:
                             target_args.pop("userAddressId", None)
 
+                    if live_cart_update:
+                        target_args.update(await self._live_cart_arguments(name, args))
+
                     # 2. Execute tool call
                     resp = await http_client.post(self.endpoint, headers=headers, json=upstream_payload)
                     if resp.status_code == 401 and requested_token and await self._refresh_access(
@@ -754,6 +798,8 @@ class ZeptoMCPClient:
                     ):
                         headers["Authorization"] = f"Bearer {self.access_token}"
                         headers["Mcp-Session-Id"] = await self._ensure_session(http_client)
+                        if live_cart_update:
+                            target_args.update(await self._live_cart_arguments(name, args))
                         resp = await http_client.post(self.endpoint, headers=headers, json=upstream_payload)
                     elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
                     parsed_body = self._parse_mcp_response(resp)
@@ -772,13 +818,23 @@ class ZeptoMCPClient:
                         self.session_id = None
                         session_id = await self._ensure_session(http_client)
                         headers["Mcp-Session-Id"] = session_id
+                        if live_cart_update:
+                            target_args.update(await self._live_cart_arguments(name, args))
                         resp = await http_client.post(self.endpoint, headers=headers, json=upstream_payload)
                         elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
                         parsed_body = self._parse_mcp_response(resp)
 
                     # 4. Handle success response
-                    if resp.status_code == 200 and "error" not in parsed_body:
-                        result_data = parsed_body.get("result", parsed_body)
+                    result_data = parsed_body.get("result", parsed_body)
+                    if resp.status_code == 200 and "error" not in parsed_body and not result_data.get("isError"):
+                        structured = result_data.get("structuredContent") or {}
+                        if target_name in ("select_saved_address", "select_store"):
+                            self.selected_store_id = structured.get("storeId")
+                            self.cart_cache["cart"] = None
+                        if target_name in (
+                            "search_products", "search_multiple_products", "get_product_details", "view_cart",
+                        ):
+                            self._remember_store_products(result_data)
                         return _tag_result(
                             {
                                 "tool_name": name,
@@ -1276,7 +1332,7 @@ class ZeptoMCPClient:
         if "structuredContent" in resp_data and "products" in resp_data["structuredContent"]:
             return [
                 {
-                    "product_id": str(item.get("id", item.get("productVariantId", ""))),
+                    "product_id": product_variant_id(item),
                     "name": item.get("name", "Product"),
                     "price": float(item.get("price", 0)),
                     "pack_size": item.get("packSize", item.get("unit", "")),

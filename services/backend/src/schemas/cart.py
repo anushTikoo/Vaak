@@ -11,6 +11,7 @@ class CartItem(BaseModel):
     unit_price: float = Field(..., ge=0.0, description="Price per unit in INR")
     image_url: str | None = None
     pack_size: str | None = None
+    store_product_id: str | None = Field(default=None, exclude=True)
 
     @computed_field
     @property

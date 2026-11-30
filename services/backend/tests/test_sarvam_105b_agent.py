@@ -865,8 +865,7 @@ async def test_single_item_cart_addition_on_followup_add_it_to_cart():
 
     assert len(res1.suggested_products) == 2
     state = voice_orchestrator.get_session_state(session_id)
-    assert "amul_calci_1" in state.last_referenced_product_ids
-    assert "Amul Calci+ Milk" in state.last_referenced_product_names
+    assert state.recent_products["amul_calci_1"].name == "Amul Calci+ Milk"
 
     # Turn 2: Follow-up "add it to cart" in Hindi "haan cart me daal do"
     tool_calls_executed = []
