@@ -1,4 +1,4 @@
-<div align="center">
+﻿<div align="center">
 
 <img src="apps/mobile/assets/images/favicon.png" alt="Vaak Logo" width="88" height="88" />
 
@@ -23,9 +23,27 @@ Vaak makes quick commerce effortless for elderly users and Indian families. Inst
 
 ## Built for Elderly Shoppers
 
-Quick-commerce apps are often overwhelming for older adults due to small text, crowded product grids, rapid promotions, and multi-step checkouts. **Vaak** removes that friction:
+There are **48 million urban seniors in India** (UNFPA 2023), yet only **5% use online shopping services independently** (HelpAge India). Around **66% say apps have confusing design** and **51% fear transaction errors**. Over **70% of elderly parents depend on their children for ordering** (NITI Aayog 2024) — and working adult children often forget or miss orders, especially during workdays.
 
-- **Patient, Jargon-Free Voice Companion** — Speaks warmly and concisely (1–2 short sentences at a time) in Indian English, Hindi, or regional Indic languages via Sarvam AI (`saaras:v4` STT, `sarvam-105b-conversations` LLM, `bulbul:v4-flash` TTS), without technical jargon.
+Quick-commerce apps have made ordering items very easy, but they are still very hard to use for elderly people in Indian households. They end up constantly asking a family member for even a simple order.
+
+**Vaak** solves this. It is a voice-first AI assistant that lets older people order on quick-commerce platforms by speaking in their own language. For example, they can start by saying:
+
+> *"Mujhe 1 kilo pyaaz aur 1 kilo gobhi chahiye."*
+
+Vaak figures out what they need, searches for it via the Zepto MCP integration, continues the conversation naturally — offering cheaper alternatives, warning about poor-reviewed products, suggesting substitutes — and once the cart is final, asks for confirmation before redirecting to UPI payment. The entire quick-commerce experience feels like a natural conversation.
+
+We go voice-first because elderly people find it hard to navigate complex interfaces, type things out, or decode e-commerce jargon. They are far more comfortable speaking in their own language. With Vaak, they no longer have to wait for their children.
+
+### Product Goals
+
+- More than **70% voice checkout completion** for users aged 60+
+- End-to-end order creation under **120 seconds** for a 3–4 item basket
+- At least **4 monthly orders per active senior user**, replacing routine kirana runs and calls to children
+
+### What Makes Vaak Different
+
+- **Patient, Jargon-Free Voice Companion** — Speaks warmly and concisely (1–2 short sentences at a time) in Indian English, Hindi, or 10 regional Indic languages via Sarvam AI (`saaras:v4` STT, `sarvam-105b-conversations` LLM, `bulbul:v4-flash` TTS), without technical jargon.
 - **Calm, Accessible Shopper Interface** — Uses high-legibility `Atkinson Hyperlegible Next` typography, a high-contrast paper-and-ink palette, reduced-motion support, and a clean single-focus microphone view by default (advanced developer tabs stay hidden unless toggled on).
 - **Voice-First, Not Voice-Only** — Every spoken action is paired with visual product cards, pack sizes, unit prices, and live cart totals so elders can verify items before paying.
 - **Deterministic Backend Guardrails** — The LLM extracts intent and issues structured tool calls (capped at 2 per turn); FastAPI deterministically validates cart math, pricing, and checkout state.
@@ -39,12 +57,12 @@ Vaak adapts automatically based on your environment variables and shop selection
 
 | Mode | Requirements | Voice Engine | Catalog & Orders | Best For |
 | --- | --- | --- | --- | --- |
-| **1. Scripted Demo Mode** | None (works out of the box) | Scripted 3-turn prompts + Piper (EN) / eSpeak NG TTS | Simulated Demo Shop (SQLite) | Trying Vaak immediately with zero setup |
-| **2. Demo Shop + Real Voice** | `SARVAM_API_KEY` | Live Sarvam STT, LLM (`sarvam-105b-conversations`), and Indic TTS | Simulated Demo Shop (SQLite) | Testing Hindi/Hinglish/Indic speech without placing real orders |
-| **3. Live Zepto + Real Voice** | `SARVAM_API_KEY` + Zepto OAuth login | Live Sarvam STT, LLM, and Indic TTS | Live Zepto MCP (`https://mcp.zepto.co.in/mcp`) | Real grocery search, cart sync, and checkout with online payment or cash on delivery |
+| **1. Scripted Demo Mode** | None (works out of the box) | Scripted 3-turn prompts + Piper (EN) / eSpeak NG TTS | Simulated Demo Shop (SQLite) with 40+ grocery items | Trying Vaak immediately with zero setup |
+| **2. Demo Shop + Real Voice** | `SARVAM_API_KEY` | Live Sarvam STT, LLM (`sarvam-105b-conversations`), and Indic TTS | Simulated Demo Shop (SQLite) with 40+ items and multilingual Indic search aliases | Testing Hindi/Hinglish/Indic speech without placing real orders |
+| **3. Live Zepto + Real Voice** | `SARVAM_API_KEY` + Zepto OAuth login | Live Sarvam STT, LLM, and Indic TTS | Live Zepto MCP (`https://mcp.zepto.co.in/mcp`) | Real grocery search, cart sync, and checkout via UPI payment or opt-in COD |
 
 > [!NOTE]
-> Live Zepto orders use online payment by default. Turn on **Cash on Delivery** in the bottom right of the shopper screen to pay in cash when the order arrives. Demo orders skip payment and delivery.
+> Live Zepto orders use **online payment (UPI) by default**: after Vaak confirms your cart, it redirects to Zepto's payment page where you open a UPI app (GooglePay, PhonePe, etc.) and enter your PIN unassisted — the voice assistant is silent during this step. **Cash on Delivery (COD)** is opt-in: toggle it on in the bottom right of the shopper screen. Note that COD may still require UPI QR scanning if the delivery rider does not carry exact change, and quick-commerce platforms sometimes temporarily disable COD. Users must already know how to use a UPI app.
 
 ---
 
@@ -226,7 +244,8 @@ Try a complete voice shopping journey right after opening Vaak. Click each turn 
 - **What happens**:
   1. The orchestrator calls `update_cart` for the selected items.
   2. FastAPI updates the authoritative cart state (SQLite-backed Demo Shop cart or Zepto MCP cart) and recalculates INR totals deterministically.
-  3. Your Cart updates immediately on screen for visual verification.
+  3. In Live Zepto mode, cart mutations go through `apply_live_cart_update()` which verifies the change was actually reflected by Zepto before confirming. The `updated_cart` field in the chat response carries the refreshed cart state directly — no extra round-trip needed.
+  4. Your Cart updates immediately on screen for visual verification.
 
 </details>
 
@@ -238,7 +257,8 @@ Try a complete voice shopping journey right after opening Vaak. Click each turn 
 - **What happens**:
   1. The orchestrator triggers deterministic checkout validation.
   2. In **Demo Shop**, the order is confirmed immediately without payment.
-  3. In **Live Zepto**, Vaak reads back the cart and total. After you confirm, Vaak opens Zepto's payment page or places a cash on delivery order if the switch is on.
+  3. In **Live Zepto** (online payment, default): Vaak reads back your cart and total. After you confirm, it redirects to Zepto's payment page. You then open a UPI app (GooglePay, PhonePe, etc.) independently and enter your PIN to complete the transaction — **the voice assistant is silent during this redirect**.
+  4. In **Live Zepto** (COD, opt-in): With the Cash on Delivery switch toggled on, confirming places the order directly. Important: COD may still require UPI QR scanning if the rider does not carry exact change. Quick-commerce platforms also sometimes temporarily disable COD — in that case the online UPI flow applies.
 
 </details>
 
@@ -260,6 +280,26 @@ Vaak maps automatic or explicit language codes to regional Sarvam `bulbul:v4-fla
 
 ---
 
+## Payment Flow and Known Limitations
+
+Understanding how Vaak handles payment helps set expectations for your users:
+
+**Online UPI Payment (Default for Live Zepto)**
+- Vaak confirms the cart verbally, then redirects the user to Zepto's secure payment page.
+- The user must open a UPI app (GooglePay, PhonePe, Paytm, etc.) and enter their PIN independently. **The voice assistant goes silent during this redirect** — there is no voice guidance on the UPI app itself.
+- Users must already know how to use a UPI app before using Vaak.
+
+**Cash on Delivery (Opt-In)**
+- Toggle **Cash on Delivery** in the bottom-right corner of the shopper screen.
+- When enabled, confirmed checkouts place the order via `create_order` with `payment_method="COD"` — no payment page redirect.
+- **Caveat**: Even with COD, delivery riders may not carry exact change. If that happens, the user must scan the rider's UPI QR code to pay — which also requires UPI familiarity.
+- Quick-commerce platforms sometimes temporarily disable COD entirely. When disabled, the standard online UPI flow applies automatically.
+
+**Demo Shop**
+- Orders are confirmed immediately with no payment step — ideal for testing without real transactions.
+
+---
+
 ## Architecture
 
 ### System Topology
@@ -272,7 +312,7 @@ flowchart LR
     Sarvam["Sarvam AI\nSTT (saaras:v4) · LLM (sarvam-105b-conversations) · TTS (bulbul:v4-flash)"]
     Offline["Offline Demo Voice\nPiper (EN) + eSpeak NG"]
     Zepto["Zepto MCP Server\nhttps://mcp.zepto.co.in/mcp"]
-    Demo["Demo Shop\nSimulated Catalog & Cart"]
+    Demo["Demo Shop\nSimulated Catalog & Cart (40+ items)"]
 
     Client -->|"/api/* (Docker) or :8000 (Local)"| Proxy
     Proxy --> API
@@ -305,7 +345,7 @@ sequenceDiagram
     LLM->>Shop: Tool calls (max 2 per turn)
     Shop-->>API: Structured products / cart state
     API->>TTS: Synthesize concise reply (<= 350 chars)
-    API-->>App: Spoken audio + reply_text + visual ProductCards
+    API-->>App: Spoken audio + reply_text + visual ProductCards + updated_cart
     App-->>User: Plays audio & renders cart/cards for review
 ```
 
@@ -435,9 +475,21 @@ Make sure you opened Vaak at `http://localhost:3000` (not `127.0.0.1:3000`) when
 </details>
 
 <details>
+<summary><strong>"Connect to Zepto" shows a warning before sign-in starts</strong></summary>
+
+Before initiating Zepto PKCE OAuth, Vaak performs a preflight check of the authorization URL. If Zepto's authorization server returns a `domain_not_whitelisted` error, Vaak shows a warning that Zepto has not yet approved this website's redirect URI. This is expected in certain development or staging environments where the OAuth client's callback URL hasn't been registered yet.
+
+</details>
+
+<details>
 <summary><strong>Can I place a Cash on Delivery (COD) order?</strong></summary>
 
-Yes. In the connected Zepto shop, turn on **Cash on Delivery** in the bottom right. The card turns yellow and says **Using COD by default**. Ask Vaak to place your order, then confirm the cart review. With the switch off, confirming checkout opens Zepto's online payment page.
+Yes, COD is an opt-in option for connected Live Zepto mode. Toggle **Cash on Delivery** in the bottom right of the shopper screen — the card turns yellow and shows **Using COD by default**. Ask Vaak to place your order and confirm the cart review.
+
+**Important caveats**:
+- Even with COD, delivery riders may not carry exact change. If that happens, you will need to scan the rider's UPI QR code — which requires you to know how to use a UPI app.
+- Quick-commerce platforms (including Zepto) sometimes temporarily disable COD. When disabled, the standard online UPI payment flow is used automatically.
+- With COD off (the default), confirming checkout redirects you to Zepto's online payment page. You then open a UPI app (GooglePay, PhonePe, etc.) and enter your PIN independently to complete the payment.
 
 </details>
 

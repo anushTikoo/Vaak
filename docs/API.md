@@ -1,4 +1,4 @@
-# Vaak (वाक्) — API Interface Contracts
+﻿# Vaak (वाक्) — API Interface Contracts
 
 All endpoints are served by the FastAPI backend (`services/backend/src/main.py`).
 
@@ -100,7 +100,9 @@ Enables or disables opt-in Cash on Delivery for the authenticated live Zepto vis
 ### `GET /api/v1/auth/zepto/login` & `POST /api/v1/auth/zepto/login`
 Generates a PKCE (`S256`) Zepto authorization URL (`https://auth.zepto.co.in/authorize`).
 - `GET` responds with a `307`/`302` redirect to Zepto login.
-- `POST` returns JSON: `{"url": "https://auth.zepto.co.in/authorize?..."}`.
+- `POST` performs a **preflight HTTP check** of the authorization URL before committing the PKCE session. It returns JSON: `{"url": "https://auth.zepto.co.in/authorize?..."}` on success.
+  - Returns `403` with `{"detail": "Zepto hasn't approved this website yet. Sign-in will be available once it does."}` if the authorization server returns a `domain_not_whitelisted` error.
+  - Returns `502` if the Zepto authorization endpoint is unreachable during the preflight check.
 
 ### `GET /api/v1/auth/zepto/callback`
 OAuth callback (`code` and `state` query parameters) that exchanges the authorization code at `https://auth.zepto.co.in/token`, persists tokens in SQLite, switches the visitor to `"live"` shop, and returns an HTML confirmation page.
@@ -157,7 +159,7 @@ Synthesizes WAV speech (base64-encoded) via Sarvam `bulbul:v4-flash` or offline 
 ## 6. Conversational Chat & Intent
 
 ### `POST /api/v1/chat/message`
-Processes natural language input, executes up to 2 Zepto MCP / Demo Shop tool calls, optionally synthesizes spoken audio, and returns visual product cards and checkout state.
+Processes natural language input, executes up to 2 Zepto MCP / Demo Shop tool calls, optionally synthesizes spoken audio, and returns visual product cards, checkout state, and an inline cart update.
 - **Request Body**:
 ```json
 {
@@ -193,10 +195,20 @@ Processes natural language input, executes up to 2 Zepto MCP / Demo Shop tool ca
   "payment_link": null,
   "order_id": null,
   "reviewed_cart": null,
-  "demo_order": null
+  "demo_order": null,
+  "updated_cart": null
 }
 ```
-*(`action_type` values: `"none"`, `"cart_updated"`, `"clarification_needed"`, `"redirect_payment"`, `"order_placed"`.)*
+
+**Key Response Fields:**
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `action_type` | string | `"none"`, `"cart_updated"`, `"clarification_needed"`, `"redirect_payment"`, or `"order_placed"` |
+| `updated_cart` | Cart \| null | When non-null, carries the refreshed cart state inline after a cart mutation — the client can apply this directly without a separate `GET /api/v1/cart` call. Present for both Demo Shop and Live Zepto cart mutations. |
+| `payment_link` | string \| null | Zepto HTTPS payment URL for UPI redirect checkout (`action_type: "redirect_payment"`). |
+| `reviewed_cart` | object \| null | Cart snapshot included in checkout review confirmations. |
+| `demo_order` | object \| null | Simulated order result for Demo Shop mode. |
 
 ### `GET /api/v1/chat/history/{session_id}`
 Retrieves recent conversational turns stored in memory for a session.
@@ -235,13 +247,13 @@ Returns the active shopping cart and calculated INR subtotal (query param `refre
 Adds an item to the cart (`201 Created`).
 
 ### `PATCH /api/v1/cart/items/{item_id}`
-Updates item quantity (`quantity: 0` removes the item).
+Updates item quantity. Setting `quantity: 0` removes the item. In Live Zepto mode, mutations are verified against the actual Zepto cart after the MCP call completes (`apply_live_cart_update()`); a `502` is returned if Zepto's cart state does not reflect the requested change.
 
 ### `DELETE /api/v1/cart/items/{item_id}`
-Removes an item from the cart.
+Removes an item from the cart. In Live Zepto mode this delegates directly to `PATCH /api/v1/cart/items/{item_id}` with `quantity: 0`, unifying the removal path with quantity-based updates.
 
 ### `POST /api/v1/cart/checkout`
-Previews (`confirm_order: false`) or submits (`confirm_order: true`) a Demo Shop or live Zepto order (`payment_method`: `"UPI"` or `"COD"`, `rider_tip`: integer INR). Live `"COD"` confirmations require opt-in Cash on Delivery enabled via `PUT /api/v1/shop/cash-on-delivery`.
+Previews (`confirm_order: false`) or submits (`confirm_order: true`) a Demo Shop or live Zepto order (`payment_method`: `"UPI"` or `"COD"`, `rider_tip`: integer INR). Live `"COD"` confirmations require opt-in Cash on Delivery enabled via `PUT /api/v1/shop/cash-on-delivery`. Live `"UPI"` confirmations return a `payment_link` for redirect to Zepto's payment page.
 
 ### `GET /api/v1/cart/checkout/{order_id}/status`
 Checks payment status for a live Zepto order (`403` when not connected to Zepto).
