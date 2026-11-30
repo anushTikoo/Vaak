@@ -307,3 +307,61 @@ async def test_connected_shopper_can_ask_for_order_status(client, monkeypatch, c
     assert {"list_order_history", "get_order_detail", "check_payment_status"} <= {
         tool["function"]["name"] for tool in tools
     }
+
+
+async def test_live_cash_on_delivery_requires_opt_in_and_fresh_review(client, monkeypatch, connect_test_visitor):
+    await connect_test_visitor(client, "test-zepto-token")
+    upstream = []
+    original_post = httpx.AsyncClient.post
+
+    async def mock_post(self, url, **kwargs):
+        if "mcp.zepto.co.in" not in str(url):
+            return await original_post(self, url, **kwargs)
+        rpc = kwargs["json"]
+        response = {}
+        if rpc["method"] == "tools/call":
+            tool = rpc["params"]
+            if tool["name"] == "view_cart":
+                response = {"items": [{"id": "milk", "name": "Milk", "price": 2500, "quantity": 2}]}
+            elif tool["name"] in ("create_order", "create_online_payment_order"):
+                upstream.append(tool)
+                response = {"summary": {"toPayAmount": 5400}}
+                if tool["arguments"]["confirmOrder"]:
+                    response["summary"]["orderId"] = "cod-order-123"
+        return httpx.Response(
+            200, headers={"Mcp-Session-Id": "mcp-test"}, json={"result": {"structuredContent": response}},
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", mock_post)
+    shop_url = "/api/v1/shop"
+    toggle_url = f"{shop_url}/cash-on-delivery"
+    assert (await client.get(shop_url)).json()["cash_on_delivery_enabled"] is False
+    review = await chat(client, "Place order", review_checkout=True)
+    assert "pay online" in review["reply_text"]
+    session = review["session_id"]
+
+    enabled = await client.put(toggle_url, json={"enabled": True})
+    assert enabled.json()["cash_on_delivery_enabled"] is True
+    assert (await client.get(shop_url)).json()["cash_on_delivery_enabled"] is True
+
+    refreshed = await chat(client, "yes", session, review_checkout=True)
+    assert refreshed["action_type"] == "order_confirmation_requested"
+    assert "pay cash" in refreshed["reply_text"]
+    assert all(not call["arguments"]["confirmOrder"] for call in upstream)
+
+    diagnostic = await client.post("/api/v1/zepto/mcp/call", json={"tool_name": "confirm_order_cod"})
+    assert diagnostic.json()["order_confirmation_guardrail_active"] is True
+
+    placed = await chat(client, "yes", session, review_checkout=True)
+    assert placed["action_type"] == "order_placed"
+    assert placed["order_id"] == "cod-order-123"
+    assert placed["payment_link"] is None
+    assert placed["demo_order"] is None
+    assert "Pay cash when it arrives" in placed["reply_text"]
+    confirmed = [call["name"] for call in upstream if call["arguments"]["confirmOrder"]]
+    assert confirmed == ["create_order"]
+
+    disabled = await client.put(toggle_url, json={"enabled": False})
+    assert disabled.json()["cash_on_delivery_enabled"] is False
+    cod = await client.post("/api/v1/cart/checkout", json={"confirm_order": True, "payment_method": "COD"})
+    assert cod.status_code == 400

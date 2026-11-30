@@ -35,6 +35,12 @@ def database() -> Iterator[sqlite3.Connection]:
                     turns INTEGER NOT NULL
                 )
             """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS cash_on_delivery_preferences (
+                    visitor TEXT PRIMARY KEY,
+                    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))
+                )
+            """)
             yield db
     finally:
         db.close()
@@ -62,12 +68,37 @@ def select_shop(shop: str) -> None:
         db.execute("UPDATE visitors SET shop = ? WHERE id = ?", (shop, visitor_id.get()))
 
 
+def cash_on_delivery_enabled() -> bool:
+    identifier = visitor_id.get()
+    if identifier is None:
+        return False
+    with database() as db:
+        row = db.execute("""
+            SELECT preference.enabled FROM cash_on_delivery_preferences AS preference
+            JOIN visitors ON visitors.id = preference.visitor
+            WHERE visitors.id = ? AND visitors.shop = 'live' AND visitors.access_token IS NOT NULL
+        """, (identifier,)).fetchone()
+    return bool(row and row[0])
+
+
+def set_cash_on_delivery(enabled: bool) -> bool:
+    with database() as db:
+        result = db.execute("""
+            INSERT INTO cash_on_delivery_preferences (visitor, enabled)
+            SELECT id, ? FROM visitors
+            WHERE id = ? AND shop = 'live' AND access_token IS NOT NULL
+            ON CONFLICT (visitor) DO UPDATE SET enabled = excluded.enabled
+        """, (enabled, visitor_id.get()))
+        return result.rowcount == 1
+
+
 def connect_zepto(identifier: str, access_token: str, refresh_token: str | None) -> None:
     with database() as db:
         db.execute(
             "UPDATE visitors SET shop = 'live', access_token = ?, refresh_token = ? WHERE id = ?",
             (access_token, refresh_token, identifier),
         )
+        db.execute("DELETE FROM cash_on_delivery_preferences WHERE visitor = ?", (identifier,))
 
 
 def refresh_zepto(identifier: str, previous_token: str, access_token: str, refresh_token: str) -> bool:

@@ -27,6 +27,7 @@ async def test_keyless_checkout_can_simulate_and_keep_cart(client, monkeypatch, 
 
     assert (await client.get(SHOP)).json() == {
         "sarvam_configured": False, "shop": "demo", "zepto_available": False, "zepto_connected": False,
+        "cash_on_delivery_enabled": False,
         "next_demo_phrase": "I need two litres of milk and six eggs",
     }
     assert (await client.get(LOGIN)).status_code == 409

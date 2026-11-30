@@ -13,7 +13,7 @@ from src.api.routes.cart import checkout_cart, invalidate_cart_cache, load_cart
 from src.core.config import settings
 from src.core.errors import VaakException
 from src.core.logging import logger
-from src.core.visitors import visitor_id, visitor_shop
+from src.core.visitors import cash_on_delivery_enabled, visitor_id, visitor_shop
 from src.schemas.cart import Cart, CheckoutRequest, CheckoutResponse
 from src.schemas.chat import ChatMessageResponse, ProductCard, ToolExecutionLog
 from src.services.sarvam.client import DEMO_VOICE_PHRASES, sarvam_client
@@ -78,12 +78,11 @@ CRITICAL INSTRUCTIONS & OPERATING RULES:
   in the same turn, even if the instruction is in an Indic language (for example, "ऑर्डर कर दो").
 - Use `view_cart` to review the basket or total. Never call `checkout_order` for a question about
   checkout, an ambiguous request, a cancellation, or a request to only add items.
-- For the live shop, an instruction to place an order with cash on delivery still means call
-  `checkout_order` immediately for online payment. For example, “Cash on delivery se karo” and
-  “ऑर्डर कैश ऑन डिलीवरी से कर दो” must both call `checkout_order`. Do not review the cart, ask for
-  confirmation, or give a text-only reply first. Cash on delivery is disabled. Zepto’s payment page
-  lets the user choose a payment method and finish payment. If the user explicitly rules out online
-  payment or asks whether COD is available, explain the limitation without starting checkout.
+- For the live shop, `checkout_order` uses the payment setting in the session context. Voice cannot
+  change that setting. For example, “Cash on delivery se karo” is a request to place an order.
+  When cash on delivery is disabled, checkout opens Zepto’s online payment page.
+  If the shopper asks about payment or says they will only accept a method that is not enabled,
+  explain how to change the setting without starting checkout.
 - For the demo shop, check out immediately when asked and omit delivery estimates from the order confirmation.
 - For order tracking, use the supplied order ID or look up the latest order with `list_order_history`.
   Use `get_order_detail` for tracking and `check_payment_status` for payment. Never invent an order ID.
@@ -110,7 +109,8 @@ SHOPPER_CHECKOUT_PROMPT = """5. VOICE CHECKOUT:
   call `checkout_order` with `confirm_reviewed_order: true`. This includes confirmations in a different
   language from the review. Do not ask for another confirmation yourself.
 - Use `view_cart` for cart or price questions. Do not use the checkout tool for a cancellation,
-  a change to the order, or an ambiguous message. Cash on delivery is disabled for live Zepto.
+  a change to the order, or an ambiguous message. Live checkout uses the payment setting in the
+  session context. Voice cannot change it. Explain how to use the Cash on Delivery switch if asked.
 - For order tracking, use the supplied order ID or look up the latest order with `list_order_history`.
   Use `get_order_detail` for tracking and `check_payment_status` for payment. Never invent an order ID.
 
@@ -235,6 +235,7 @@ def extract_product_cards(tool_name: str, tool_response: dict[str, Any]) -> list
 class ReviewedOrder:
     items: tuple[tuple[str, int, float], ...]
     payable: float | None
+    payment_method: str
 
 
 @dataclass
@@ -417,6 +418,14 @@ class VoiceOrchestrator:
         # 3. Equip 105B Reasoning Agent with Zepto MCP capabilities and dialogue state
         zepto = current_zepto()
         is_live = zepto.is_authenticated
+        use_cod = is_live and cash_on_delivery_enabled()
+        payment_method = "COD" if use_cod else "UPI"
+        if use_cod:
+            payment_context = "Cash on delivery is enabled and is the default for this live Zepto shop."
+        elif is_live:
+            payment_context = "Cash on delivery is disabled. This live Zepto shop uses online payment."
+        else:
+            payment_context = "This is the simulated shop. No payment or delivery takes place."
         tools = [
             tool for tool in zepto.get_chat_tools() if tool["function"]["name"] not in PROVIDER_CHECKOUT_TOOLS
         ] + [REVIEW_CHECKOUT_TOOL if review_checkout else VOICE_CHECKOUT_TOOL]
@@ -433,10 +442,7 @@ class VoiceOrchestrator:
             f"Write the reply in {reply_language}. Match this language even if earlier turns, "
             "examples, or tool results use a different language."
         )
-        context_notes = [
-            "This is the live Zepto shop. Cash on delivery is disabled."
-            if is_live else "This is the simulated shop. No payment or delivery takes place."
-        ]
+        context_notes = [payment_context]
         if review_checkout and pending_review:
             context_notes.append("The shopper has heard an order review and their approval is pending.")
         if state.rolling_summary:
@@ -558,7 +564,9 @@ class VoiceOrchestrator:
                                         "Your order has already been started. Check its status before trying again."
                                     )
                                     break
-                                current_cart, snapshot, review_reply = await self._cart_for_review(is_live)
+                                current_cart, snapshot, review_reply = await self._cart_for_review(
+                                    is_live, payment_method,
+                                )
                                 if not snapshot:
                                     state.reviewed_order = None
                                     checkout_reply = review_reply
@@ -578,11 +586,15 @@ class VoiceOrchestrator:
                                 state.reviewed_order = None
                                 # The provider can receive the order even if the response is lost.
                                 state.checkout_started = True
-                                order = await checkout_cart(CheckoutRequest(confirm_order=True, payment_method="UPI"))
+                                order = await checkout_cart(CheckoutRequest(
+                                    confirm_order=True, payment_method=payment_method,
+                                ))
                                 if not is_live:
                                     state.checkout_started = False
                         else:
-                            order = await checkout_cart(CheckoutRequest(confirm_order=True, payment_method="UPI"))
+                            order = await checkout_cart(CheckoutRequest(
+                                confirm_order=True, payment_method=payment_method,
+                            ))
                     except HTTPException as exc:
                         if review_checkout and (not is_live or exc.status_code == 400):
                             state.checkout_started = False
@@ -592,7 +604,7 @@ class VoiceOrchestrator:
 
                     order_id = order.order_id
                     payment_link = order.payment_link
-                    if is_live:
+                    if is_live and order.payment_method == "UPI":
                         action_type = "redirect_payment"
                         estimate = (
                             f"Delivery is estimated at {order.eta_minutes} minutes after payment. "
@@ -604,7 +616,8 @@ class VoiceOrchestrator:
                         )
                     else:
                         action_type = "order_placed"
-                        demo_order = order
+                        if not is_live:
+                            demo_order = order
                         checkout_reply = order.message
                     tool_logs.append(ToolExecutionLog(tool_name=tool_name, summary=checkout_reply))
                     break
@@ -804,14 +817,16 @@ class VoiceOrchestrator:
             demo_order=demo_order,
         )
 
-    async def _cart_for_review(self, is_live: bool) -> tuple[Cart, ReviewedOrder | None, str]:
+    async def _cart_for_review(
+        self, is_live: bool, payment_method: str = "UPI",
+    ) -> tuple[Cart, ReviewedOrder | None, str]:
         cart = (await load_cart(refresh=True, allow_cached_on_error=False)).model_copy(deep=True)
         items = tuple(sorted((item.product_id, item.quantity, item.unit_price) for item in cart.items))
         if not items:
             return cart, None, "Your cart is empty. Add something before placing an order."
         payable = None
         if is_live:
-            preview = await checkout_cart(CheckoutRequest(payment_method="UPI"))
+            preview = await checkout_cart(CheckoutRequest(payment_method=payment_method))
             payable = preview.to_pay or None
         total = (
             f"The total is {payable:.2f} rupees." if payable is not None else
@@ -828,10 +843,13 @@ class VoiceOrchestrator:
         if remaining := len(cart.items) - len(names):
             names.append(f"{remaining} more {'product' if remaining == 1 else 'products'} shown on screen")
         contents = ", ".join(names)
+        payment = ""
+        if is_live:
+            payment = " You’ll pay cash when it arrives." if payment_method == "COD" else " You’ll pay online."
         return (
             cart,
-            ReviewedOrder(items, payable),
-            f"Just to confirm, your cart has {contents}. {total} Are you sure you want to place this order?",
+            ReviewedOrder(items, payable, payment_method),
+            f"Just to confirm, your cart has {contents}. {total}{payment} Are you sure you want to place this order?",
         )
 
     async def _process_mock_test_intent(

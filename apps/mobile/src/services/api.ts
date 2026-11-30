@@ -47,6 +47,7 @@ export interface ShopStatus {
   shop: 'demo' | 'live' | null;
   zepto_available: boolean;
   zepto_connected: boolean;
+  cash_on_delivery_enabled: boolean;
   next_demo_phrase?: string;
 }
 
@@ -254,6 +255,16 @@ export class VaakApi {
       body: JSON.stringify({ shop }),
     });
     if (!response.ok) throw await responseError(response, 'Vaak could not open this shop.');
+    return response.json();
+  }
+
+  static async setCashOnDelivery(enabled: boolean): Promise<ShopStatus> {
+    const response = await backendFetch(`${API_BASE_URL}/api/v1/shop/cash-on-delivery`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    });
+    if (!response.ok) throw await responseError(response, 'Vaak could not save your payment setting.');
     return response.json();
   }
 

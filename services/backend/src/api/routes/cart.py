@@ -6,7 +6,7 @@ from uuid import NAMESPACE_DNS, UUID, uuid5
 
 from fastapi import APIRouter, HTTPException, status
 
-from src.core.visitors import sandbox_cart, visitor_id
+from src.core.visitors import cash_on_delivery_enabled, sandbox_cart, visitor_id
 from src.schemas.cart import (
     AddCartItemRequest,
     Cart,
@@ -214,18 +214,23 @@ async def remove_cart_item(item_id: UUID):
 
 @router.post("/checkout", response_model=CheckoutResponse)
 async def checkout_cart(req: CheckoutRequest = CheckoutRequest()):
-    """Preview a cart or submit a demo order or live online checkout."""
-    is_upi = req.payment_method.upper() == "UPI"
+    """Preview a cart or submit a demo or live order."""
+    payment_method = req.payment_method.upper()
+    is_upi = payment_method == "UPI"
     tool_to_call = "create_online_payment_order" if is_upi else "create_order"
 
     zepto = current_zepto()
     if zepto.is_authenticated:
-        if req.confirm_order and not is_upi:
-            raise HTTPException(400, "Cash on delivery is disabled. Use UPI checkout.")
+        if payment_method not in ("UPI", "COD"):
+            raise HTTPException(400, "Choose online payment or cash on delivery.")
+        if req.confirm_order and not is_upi and not cash_on_delivery_enabled():
+            raise HTTPException(400, "Cash on delivery is disabled. Enable it in the shop to pay on delivery.")
         tool_result = await zepto.call_tool(
             tool_to_call,
             {"confirmOrder": req.confirm_order, "riderTip": req.rider_tip},
         )
+        if req.confirm_order and tool_result.get("order_confirmation_guardrail_active"):
+            raise HTTPException(400, "Cash on delivery is disabled. Enable it in the shop to pay on delivery.")
         resp_payload = tool_result.get("response") or tool_result
         structured = resp_payload.get("structuredContent") or {}
 
@@ -293,7 +298,7 @@ async def checkout_cart(req: CheckoutRequest = CheckoutRequest()):
 
         if req.confirm_order:
             url = urlsplit(payment_link) if isinstance(payment_link, str) else None
-            if not url or url.scheme != "https" or not url.hostname:
+            if is_upi and (not url or url.scheme != "https" or not url.hostname):
                 raise HTTPException(
                     502, "Zepto did not return a payment page. Check the Zepto app before trying again."
                 )
@@ -302,11 +307,11 @@ async def checkout_cart(req: CheckoutRequest = CheckoutRequest()):
             invalidate_cart_cache()
             return CheckoutResponse(
                 is_preview=False,
-                status="INITIATED",
+                status="INITIATED" if is_upi else "confirmed",
                 order_id=order_id,
                 order_code=order_code,
-                payment_method="UPI",
-                payment_link=payment_link,
+                payment_method="UPI" if is_upi else "COD",
+                payment_link=payment_link if is_upi else None,
                 subtotal=sub_val,
                 delivery_fee=del_val,
                 packaging_fee=pack_val,
@@ -316,7 +321,10 @@ async def checkout_cart(req: CheckoutRequest = CheckoutRequest()):
                 delivery_address=addr_text,
                 eta_minutes=eta,
                 requires_confirmation=False,
-                message="Zepto checkout started. Complete payment on the UPI page.",
+                message=(
+                    "Zepto checkout started. Complete payment on the UPI page."
+                    if is_upi else "Your Zepto order is placed. Pay cash when it arrives."
+                ),
             )
 
         return CheckoutResponse(

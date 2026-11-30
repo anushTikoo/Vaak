@@ -5,6 +5,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 import type { CartData } from '@/services/api';
 
+import type { OrderConfirmationKind } from './shop-context';
 import { GlassSurface, VoiceWave } from './voice-surface';
 import type { VoicePhase } from './voice-wave-types';
 
@@ -68,7 +69,13 @@ function ReplyQuote({ text, reducedMotion }: { text: string; reducedMotion: bool
   );
 }
 
-export function OrderSuccess({ kind, top, onDismiss }: { kind: 'demo' | 'live'; top: number; onDismiss: () => void }) {
+const orderSuccessCopy = {
+  demo: { title: 'Simulated order placed', body: 'No payment or delivery.' },
+  live: { title: 'Order placed on Zepto', body: 'Payment confirmed.' },
+  cod: { title: 'Order placed on Zepto', body: 'Pay cash when it arrives.' },
+};
+
+export function OrderSuccess({ kind, top, onDismiss }: { kind: OrderConfirmationKind; top: number; onDismiss: () => void }) {
   const reducedMotion = useReducedMotion();
   const [enter] = useState(() => new Animated.Value(0));
   const [tick] = useState(() => new Animated.Value(0));
@@ -94,8 +101,8 @@ export function OrderSuccess({ kind, top, onDismiss }: { kind: 'demo' | 'live'; 
         <View style={styles.check} />
       </Animated.View>
       <View style={styles.successCopy} accessibilityRole="alert" accessibilityLiveRegion="polite">
-        <Text style={styles.successTitle}>{kind === 'live' ? 'Order placed on Zepto' : 'Simulated order placed'}</Text>
-        <Text style={styles.successBody}>{kind === 'live' ? 'Payment confirmed.' : 'No payment or delivery.'}</Text>
+        <Text style={styles.successTitle}>{orderSuccessCopy[kind].title}</Text>
+        <Text style={styles.successBody}>{orderSuccessCopy[kind].body}</Text>
       </View>
       <Pressable accessibilityRole="button" accessibilityLabel="Dismiss confirmation" onPress={onDismiss}
         style={({ pressed }) => [styles.dismiss, pressed && styles.dismissPressed]}>

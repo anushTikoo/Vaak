@@ -10,14 +10,12 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { AnimatedSplashOverlay } from '@/components/animated-icon';
 import AppTabs from '@/components/app-tabs';
 import { DeveloperModeContext } from '@/components/developer-mode';
-import { DemoOrderContext, ShopContext } from '@/components/shop-context';
+import { DemoOrderContext, ShopContext, type OrderConfirmationKind } from '@/components/shop-context';
 import { ShopPicker } from '@/components/shop-picker';
 import { OrderSuccess, shopperColors, shopperFont } from '@/components/shopper-voice';
 import { API_BASE_URL, CheckoutResponse, ShopStatus, VaakApi } from '@/services/api';
 
 SplashScreen.preventAutoHideAsync();
-
-const paymentNotice = 'Cash on delivery is disabled. Pay with UPI.';
 
 export default function TabLayout() {
   const colorScheme = useColorScheme();
@@ -37,12 +35,13 @@ export default function TabLayout() {
   const [toggleScale] = useState(() => new Animated.Value(1));
   const [changeShopArrow] = useState(() => new Animated.Value(0));
   const [demoOrder, setDemoOrder] = useState<CheckoutResponse>();
-  const [confirmation, setConfirmation] = useState<{ kind: 'demo' | 'live'; key: number }>();
-  const showConfirmation = useCallback((kind: 'demo' | 'live') => {
+  const [confirmation, setConfirmation] = useState<{ kind: OrderConfirmationKind; key: number }>();
+  const showConfirmation = useCallback((kind: OrderConfirmationKind) => {
     setConfirmation((previous) => ({ kind, key: (previous?.key ?? 0) + 1 }));
   }, []);
   const dismissConfirmation = useCallback(() => setConfirmation(undefined), []);
   const [status, setStatus] = useState<ShopStatus>();
+  const [savingPayment, setSavingPayment] = useState(false);
   const [choosing, setChoosing] = useState<boolean | null>(null);
   const [working, setWorking] = useState(false);
   const [connecting, setConnecting] = useState(false);
@@ -168,6 +167,22 @@ export default function TabLayout() {
 
   const showSetup = showShopPicker || !status;
   const activeShop = showSetup ? null : status?.shop;
+  const cashOnDelivery = status?.cash_on_delivery_enabled ?? false;
+
+  async function toggleCashOnDelivery() {
+    setSavingPayment(true);
+    setError('');
+    try {
+      const saved = await VaakApi.setCashOnDelivery(!cashOnDelivery);
+      setStatus((previous) => previous?.shop === 'live'
+        ? { ...previous, cash_on_delivery_enabled: saved.cash_on_delivery_enabled }
+        : previous);
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally {
+      setSavingPayment(false);
+    }
+  }
 
   function moveChangeShopArrow(hovering: boolean) {
     if (reducedMotion) return;
@@ -237,13 +252,30 @@ export default function TabLayout() {
               paddingLeft: insets.left + (compact ? 16 : 36),
               paddingRight: insets.right + (compact ? 16 : 36),
             }]}>
-              {activeShop === 'demo' && <Notice shop="demo" text="Demo shop" />}
-              {activeShop === 'live' && <Notice shop="live" text="Shopping on Zepto" />}
-              {activeShop === 'live' && <Notice text={paymentNotice} warning />}
-              {activeShop && !status?.sarvam_configured && (
-                <Notice text="Sarvam API key not set. Using demo voice." warning />
+              <View style={styles.footerNotices}>
+                {activeShop === 'demo' && <Notice shop="demo" text="Demo shop" />}
+                {activeShop === 'live' && <Notice shop="live" text="Shopping on Zepto" />}
+                {activeShop && !status?.sarvam_configured && (
+                  <Notice text="Sarvam API key not set. Using demo voice." warning />
+                )}
+                {error ? <Notice text={error} warning alert /> : null}
+              </View>
+              {activeShop === 'live' && (
+                <Pressable accessibilityRole="switch" accessibilityLabel="Cash on delivery"
+                  accessibilityState={{ checked: cashOnDelivery, disabled: savingPayment, busy: savingPayment }}
+                  accessibilityHint="Sets the default payment method for Zepto orders"
+                  disabled={savingPayment} onPress={toggleCashOnDelivery}
+                  style={({ pressed }) => [styles.notice, styles.paymentControl,
+                    cashOnDelivery ? styles.warning : styles.shopNotice, pressed && styles.pressed]}>
+                  {cashOnDelivery && <WarningIcon />}
+                  <Text style={[styles.noticeText, cashOnDelivery ? styles.warningText : styles.shopNoticeText]}>
+                    {cashOnDelivery ? 'Using COD by default' : 'Cash on delivery off'}
+                  </Text>
+                  <View aria-hidden style={[styles.modeTrack, cashOnDelivery && styles.paymentTrackOn]}>
+                    <View style={[styles.modeThumb, cashOnDelivery && styles.paymentThumbOn]} />
+                  </View>
+                </Pressable>
               )}
-              {error ? <Notice text={error} warning alert /> : null}
             </View>
           )}
           <Pressable
@@ -283,6 +315,15 @@ export default function TabLayout() {
   );
 }
 
+function WarningIcon() {
+  return (
+    <View aria-hidden style={styles.warningIcon}>
+      <View style={styles.warningStem} />
+      <View style={styles.warningDot} />
+    </View>
+  );
+}
+
 function Notice({ text, warning, alert, shop }: {
   text: string; warning?: boolean; alert?: boolean; shop?: 'demo' | 'live';
 }) {
@@ -290,10 +331,7 @@ function Notice({ text, warning, alert, shop }: {
     <View style={[styles.notice, warning ? styles.warning : styles.shopNotice]}
       accessibilityRole={alert ? 'alert' : undefined}>
       {warning ? (
-        <View aria-hidden style={styles.warningIcon}>
-          <View style={styles.warningStem} />
-          <View style={styles.warningDot} />
-        </View>
+        <WarningIcon />
       ) : (
         <Image aria-hidden style={styles.shopNoticeIcon} source={shop === 'live'
           ? require('@/assets/images/zepto-z.png')
@@ -312,7 +350,11 @@ const styles = StyleSheet.create({
   phoneTopBar: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 10 },
   wordmark: { fontFamily: shopperFont, color: shopperColors.green, fontSize: 40, lineHeight: 46, letterSpacing: -1.5, fontWeight: '700' },
   phoneWordmark: { fontSize: 34, lineHeight: 42, letterSpacing: -1 },
-  footer: { paddingTop: 8, gap: 6, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'flex-start' },
+  footer: { paddingTop: 8, gap: 6, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'flex-end' },
+  footerNotices: { maxWidth: '100%', flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
+  paymentControl: { marginLeft: 'auto', minHeight: 44, paddingHorizontal: 10, gap: 8 },
+  paymentTrackOn: { backgroundColor: '#7D4F13' },
+  paymentThumbOn: { alignSelf: 'flex-end' },
   notice: {
     flexDirection: 'row', alignItems: 'center', gap: 6, minHeight: 27, maxWidth: '100%',
     paddingHorizontal: 8, paddingVertical: 4, borderRadius: 8,

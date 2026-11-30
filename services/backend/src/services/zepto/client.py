@@ -10,7 +10,7 @@ import httpx
 
 from src.core.config import settings
 from src.core.logging import logger
-from src.core.visitors import refresh_zepto, sandbox_cart, visitor_id, visitor_shop
+from src.core.visitors import cash_on_delivery_enabled, refresh_zepto, sandbox_cart, visitor_id, visitor_shop
 from src.schemas.cart import Cart, CartItem
 from src.services.sarvam.client import sarvam_client
 
@@ -333,7 +333,7 @@ class ZeptoMCPClient:
         self.selected_address_id: str | None = None
         self.selected_store_id: str | None = None
         self.device_id: str = "vaak-app-client-560038"
-        # Temporary safety guardrail: prevent any automated/accidental live purchase confirmation
+        # Keep order confirmations from diagnostic and raw agent tool calls in preview mode.
         self.order_confirmation_guardrail_enabled: bool = True
 
         self._refresh_lock = asyncio.Lock()
@@ -675,7 +675,10 @@ class ZeptoMCPClient:
         live_request = self.is_authenticated or (force_upstream and not visitor_id.get())
         is_cod_confirmation = target_name == "create_order" and target_args.get("confirmOrder")
         is_online_confirmation = target_name == "create_online_payment_order" and target_args.get("confirmOrder")
-        block_cod = is_cod_confirmation and (live_request or (self.order_confirmation_guardrail_enabled and enforce_guardrail))
+        block_cod = is_cod_confirmation and (
+            (live_request and (enforce_guardrail or not cash_on_delivery_enabled()))
+            or (self.order_confirmation_guardrail_enabled and enforce_guardrail)
+        )
         block_online = live_request and is_online_confirmation and enforce_guardrail
         guardrail_applied = bool(block_cod or block_online)
         if guardrail_applied:
@@ -737,6 +740,13 @@ class ZeptoMCPClient:
                         except Exception as sess_err:
                             logger.warning(f"Could not establish MCP session: {sess_err}")
 
+                    if target_name == "create_order":
+                        address_id = orig_args.get("userAddressId") or self.selected_address_id
+                        if address_id:
+                            target_args["userAddressId"] = address_id
+                        else:
+                            target_args.pop("userAddressId", None)
+
                     # 2. Execute tool call
                     resp = await http_client.post(self.endpoint, headers=headers, json=upstream_payload)
                     if resp.status_code == 401 and requested_token and await self._refresh_access(
@@ -752,7 +762,10 @@ class ZeptoMCPClient:
                     err_text = str(parsed_body.get("error", ""))
                     if (
                         self.is_authenticated
-                        and not (target_name == "create_online_payment_order" and target_args.get("confirmOrder"))
+                        and not (
+                            target_name in ("create_order", "create_online_payment_order")
+                            and target_args.get("confirmOrder")
+                        )
                         and (resp.status_code in (400, 404) or "Mcp-Session-Id" in err_text)
                     ):
                         logger.info("Mcp-Session-Id expired or missing. Re-initializing session and retrying...")

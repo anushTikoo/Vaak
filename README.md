@@ -38,10 +38,10 @@ Vaak adapts automatically based on your environment variables and shop selection
 | --- | --- | --- | --- | --- |
 | **1. Scripted Demo Mode** | None (works out of the box) | Scripted 3-turn prompts + Piper (EN) / eSpeak NG TTS | Simulated Demo Shop (SQLite) | Trying Vaak immediately with zero setup |
 | **2. Demo Shop + Real Voice** | `SARVAM_API_KEY` | Live Sarvam STT, LLM (`sarvam-105b-conversations`), and Indic TTS | Simulated Demo Shop (SQLite) | Testing Hindi/Hinglish/Indic speech without placing real orders |
-| **3. Live Zepto + Real Voice** | `SARVAM_API_KEY` + Zepto OAuth login | Live Sarvam STT, LLM, and Indic TTS | Live Zepto MCP (`https://mcp.zepto.co.in/mcp`) | Real grocery search, cart sync, and UPI/online payment checkout |
+| **3. Live Zepto + Real Voice** | `SARVAM_API_KEY` + Zepto OAuth login | Live Sarvam STT, LLM, and Indic TTS | Live Zepto MCP (`https://mcp.zepto.co.in/mcp`) | Real grocery search, cart sync, and checkout with online payment or cash on delivery |
 
 > [!NOTE]
-> For live Zepto orders, **Cash on Delivery is disabled**. When you confirm checkout, Vaak opens Zepto's online payment page to complete payment. Demo orders skip payment and delivery.
+> Live Zepto orders use online payment by default. Turn on **Cash on Delivery** in the bottom right of the shopper screen to pay in cash when the order arrives. Demo orders skip payment and delivery.
 
 ---
 
@@ -192,7 +192,7 @@ Try a complete voice shopping journey right after opening Vaak. Click each turn 
 - **What happens**:
   1. The orchestrator triggers deterministic checkout validation.
   2. In **Demo Shop**, the order is confirmed immediately without payment.
-  3. In **Live Zepto**, Vaak initiates online payment checkout and opens Zepto's payment page so you can pay via UPI/online methods.
+  3. In **Live Zepto**, Vaak reads back the cart and total. After you confirm, Vaak opens Zepto's payment page or places a cash on delivery order if the switch is on.
 
 </details>
 
@@ -391,7 +391,7 @@ Make sure you opened Vaak at `http://localhost:3000` (not `127.0.0.1:3000`) when
 <details>
 <summary><strong>Can I place a Cash on Delivery (COD) order?</strong></summary>
 
-No. Cash on Delivery is disabled for live Zepto checkouts. Even if you ask for COD by voice, Vaak proceeds to Zepto's online payment checkout page where you can complete payment via UPI or other online methods.
+Yes. In the connected Zepto shop, turn on **Cash on Delivery** in the bottom right. The card turns yellow and says **Using COD by default**. Ask Vaak to place your order, then confirm the cart review. With the switch off, confirming checkout opens Zepto's online payment page.
 
 </details>
 

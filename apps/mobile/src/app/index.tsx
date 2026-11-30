@@ -481,7 +481,10 @@ export default function VoiceHomeScreen() {
     if (chat.action_type !== 'order_placed' && !link) return;
     if (chat.demo_order) demoOrder?.setOrder(chat.demo_order);
     if (!link) {
-      if (developerMode) showOrderNotice('Simulated order placed');
+      if (isLive && !chat.demo_order) {
+        activeSessionIdRef.current = undefined;
+        showConfirmation?.('cod');
+      } else if (developerMode) showOrderNotice('Simulated order placed');
       else showConfirmation?.('demo');
       return;
     }

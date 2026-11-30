@@ -9,8 +9,10 @@ export function useShop() {
 }
 
 
+export type OrderConfirmationKind = 'demo' | 'live' | 'cod';
+
 export const DemoOrderContext = createContext<{
   order?: CheckoutResponse;
   setOrder: (order: CheckoutResponse) => void;
-  showConfirmation: (kind: 'demo' | 'live') => void;
+  showConfirmation: (kind: OrderConfirmationKind) => void;
 } | null>(null);
