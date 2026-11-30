@@ -1,47 +1,60 @@
-# Vaak (वाक्) — Cloudflare & Deployment Guide
+# Vaak (वाक्) — Deployment Guide
 
-This guide documents the setup process for Cloudflare Python Workers, Neon PostgreSQL, and Cloudflare Hyperdrive.
+This guide covers containerized local/self-hosted deployment via Docker Compose and the deferred Cloudflare Python Workers + Neon PostgreSQL setup.
 
 > [!NOTE]
-> Cloudflare hosting and public deployment are deferred until local MVP verification is finalized. This guide outlines the setup for future staging and production rollouts.
+> Cloudflare hosting and public deployment are deferred until local verification is finalized. Docker Compose is the primary supported way to run the full stack today.
 
 ---
 
-## 1. Cloudflare Python Worker Setup
+## 1. Docker Compose Deployment (Current)
 
-The backend uses Cloudflare's official Python Workers runtime with FastAPI ASGI integration (`workers.asgi.entrypoint(app)`).
+The repository includes a complete production-style two-container setup (`docker-compose.yml`):
+- **`web` (`docker/web.Dockerfile` + `docker/nginx.conf`)**: Exports the Expo web app with `EXPO_PUBLIC_SAME_ORIGIN=true`, serves static assets via Nginx on port `3000` (and `127.0.0.1:8000` for local OAuth callback routing), and proxies `/api/*` and `/health` to `backend`.
+- **`backend` (`services/backend/Dockerfile`)**: Runs FastAPI on Python 3.12 with `uv`, `ffmpeg`, `espeak-ng`, and the 114 MB Piper English voice model (`en_US-ljspeech-high.onnx`), persisting SQLite state in the `visitor-data` volume (`/app/var/visitors.sqlite3`).
 
-### Steps to Deploy:
+```sh
+docker compose up --build
+```
+
+---
+
+## 2. Cloudflare Python Worker Setup (Deferred)
+
+`services/backend/src/main.py` already exposes the Cloudflare Workers ASGI entrypoint (`Default = asgi.entrypoint(app)`), and `services/backend/wrangler.jsonc` configures `compatibility_flags: ["python_workers"]`.
+
+### Steps to Deploy (Future):
 1. **Authenticate Wrangler**:
-   ```bash
+   ```sh
    npx wrangler login
    ```
 2. **Review `services/backend/wrangler.jsonc`**:
-   Ensures `compatibility_flags: ["python_workers"]` is enabled.
+   Confirms `main: "src/main.py"` and `compatibility_flags: ["python_workers"]`.
 3. **Local Worker Simulation**:
-   ```bash
+   ```sh
    cd services/backend
    npx wrangler dev
    ```
 4. **Deploy to Cloudflare Workers**:
-   ```bash
+   ```sh
    cd services/backend
    npx wrangler deploy
    ```
 
 ---
 
-## 2. Neon PostgreSQL & Hyperdrive Configuration
+## 3. Neon PostgreSQL & Hyperdrive Configuration (Deferred)
+
+Currently, Vaak persists visitor sessions, demo carts, Zepto OAuth tokens, and COD preferences in SQLite (`VISITOR_DB_PATH`). When migrating to stateless edge Workers:
 
 1. Create a serverless PostgreSQL database on [Neon](https://neon.tech).
-2. Copy the connection string:
-   `postgres://[user]:[password]@[neon-host]/[dbname]?sslmode=require`
+2. Add an async PostgreSQL driver (such as `asyncpg`) to `services/backend/pyproject.toml` and wire `DATABASE_URL` in `services/backend/src/core/`.
 3. Configure Cloudflare Hyperdrive:
-   ```bash
+   ```sh
    npx wrangler hyperdrive create vaak-db-hyperdrive \
      --connection-string="postgres://[user]:[password]@[neon-host]/[dbname]?sslmode=require"
    ```
-4. Bind the Hyperdrive ID into `wrangler.jsonc`:
+4. Uncomment and populate the `hyperdrive` block in `services/backend/wrangler.jsonc`:
    ```jsonc
    "hyperdrive": [
      {
@@ -53,12 +66,13 @@ The backend uses Cloudflare's official Python Workers runtime with FastAPI ASGI 
 
 ---
 
-## 3. Cloudflare Secrets Management
+## 4. Secrets Management
 
-Never commit secrets to Git or include them in client builds. Set secrets via Wrangler CLI:
+Never commit secrets to Git or include them in client builds. Set server secrets via Wrangler CLI when deploying to Cloudflare:
 
-```bash
+```sh
 cd services/backend
 npx wrangler secret put SARVAM_API_KEY
-npx wrangler secret put ZEPTO_CLIENT_SECRET
 ```
+
+*(Note: The default Zepto integration uses a public PKCE OAuth client via `ZEPTO_CLIENT_ID` and `ZEPTO_REDIRECT_URI` and does not require `ZEPTO_CLIENT_SECRET` unless you register a confidential OAuth client.)*

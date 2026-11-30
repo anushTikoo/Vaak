@@ -1,59 +1,64 @@
 # Vaak (वाक्) — External Integrations & Providers
 
-This document details the technical specifications, security models, and known limitations of Vaak's external integrations.
+This document details the technical specifications, security models, and behavior of Vaak's external integrations and local fallbacks.
 
 ---
 
 ## 1. Sarvam AI (Voice & Indic Intelligence)
 
-Sarvam provides speech-to-text, text-to-speech, and conversational reasoning tailored for Indian languages and accents.
+Sarvam provides speech-to-text, text-to-speech, and conversational reasoning tailored for Indian languages and accents (`services/backend/src/services/sarvam/client.py`).
 
 ### A. Speech-to-Text (STT)
 - **Model**: `saaras:v4`
-- **Real-Time Streaming Endpoint**: `wss://api.sarvam.ai/speech-to-text-realtime/ws`
-- **Features**: Automatic language detection across 10+ Indic languages + Indian English, low-latency chunk streaming.
-- **Provider Interface**: `src/services/sarvam/client.py -> transcribe_audio()`
+- **Configured Streaming Endpoint**: `wss://api.sarvam.ai/speech-to-text-realtime/ws` (`SARVAM_STT_ENDPOINT`)
+- **Features**: Automatic language detection across Indian English and 10 regional Indic languages (`hi-IN`, `bn-IN`, `gu-IN`, `kn-IN`, `mr-IN`, `pa-IN`, `ta-IN`, `te-IN`, `ml-IN`, `od-IN` / `or-IN`).
+- **Billing Guardrail**: Uploaded audio is pre-validated locally (`services/backend/src/utils/audio_validator.py`) before calling Sarvam STT to prevent billing on empty, silent, or corrupted clips.
 
 ### B. Text-to-Speech (TTS)
 - **Model**: `bulbul:v4-flash`
-- **Streaming Endpoint**: `wss://api.sarvam.ai/text-to-speech/ws`
-- **Provider Interface**: `src/services/sarvam/client.py -> generate_speech()`
+- **Configured Streaming Endpoint**: `wss://api.sarvam.ai/text-to-speech/ws` (`SARVAM_TTS_ENDPOINT`)
+- **Speaker Mapping & Caching**: `LANGUAGE_SPEAKER_MAP` maps detected language codes to regional speakers and caches up to 256 synthesized responses in an in-memory LRU cache (`_audio_cache`).
 
 ### C. Conversational LLM
-- **Primary Model**: `sarvam-105b-conversations`
-- **Fallback / Evaluation Model**: `sarvam-105b`
-- **Role**: Tool/function calling for product search and cart modification.
-- **Rule**: The LLM NEVER mutates order status or final financial commitments directly. Tool calls are strictly intercepted and validated by backend business rules.
+- **Primary Model**: `sarvam-105b-conversations` (`SARVAM_LLM_MODEL`)
+- **Role**: Intent extraction and structured tool calling (`MAX_TOOL_CALLS_PER_TURN = 2`) for product search, cart viewing/updates, address/serviceability lookup, order tracking, and checkout.
+- **Elderly-First Persona & Guardrail**: `VAAK_105B_SYSTEM_PROMPT` instructs Vaak to keep spoken responses concise (`<= 350` chars / 1–2 sentences), warm, and free of technical jargon while backend business rules enforce pricing and checkout transitions deterministically.
+
+### D. Keyless Offline Demo Fallback
+When `SARVAM_API_KEY` is unset or empty:
+- **STT**: Cycles through the 3-turn `DEMO_VOICE_PHRASES` sequence per visitor (`"I need two litres of milk and six eggs"`, `"Yes, add them to my cart"`, `"Place order"`).
+- **TTS**: Synthesizes English replies locally using Piper (`en_US-ljspeech-high.onnx`, bundled in `services/backend/Dockerfile`) and falls back to `espeak-ng` for other languages or local non-Docker setups.
 
 ---
 
 ## 2. Zepto MCP (Quick Commerce Integration)
 
-### A. Official Specification
+### A. Specification & Endpoint
 - **Repository**: [https://github.com/zeptonow/mcp](https://github.com/zeptonow/mcp)
-- **Hosted MCP Endpoint**: `https://mcp.zepto.co.in/mcp`
+- **Hosted MCP Endpoint**: `https://mcp.zepto.co.in/mcp` (`ZEPTO_MCP_ENDPOINT`)
+- **Client Implementation**: `services/backend/src/services/zepto/client.py`
 
-### B. Authentication & OAuth Protocol
-- Zepto authentication uses an OAuth flow with phone number verification and OTP.
-- **Security Invariant**: Never expose user OAuth tokens, client secrets, or session cookies to the mobile client. All tokens are securely encrypted and persisted on the backend (PostgreSQL).
-- During initial interactive authorization, the backend will coordinate with the developer to supply the OTP.
+### B. Authentication (OAuth 2.0 PKCE)
+- Zepto sign-in uses **OAuth 2.0 Authorization Code Flow with PKCE (`S256`)** via `https://auth.zepto.co.in/authorize` and `https://auth.zepto.co.in/token` (`services/backend/src/api/routes/auth.py`).
+- Uses the public PKCE client ID (`ZEPTO_CLIENT_ID`, no client secret required locally) and `ZEPTO_REDIRECT_URI` (default `http://localhost:8000/api/v1/auth/zepto/callback`).
+- Pending PKCE verifier/state pairs expire after 10 minutes (`600s`). Access and refresh tokens are persisted on the backend in SQLite and refreshed automatically on `401` responses.
+- **Security Invariant**: Never expose Zepto OAuth tokens or visitor secrets to the mobile/web client.
 
-### C. Critical Known Uncertainty & Mitigation: Cart Synchronization
-Investigated GitHub issues on Zepto MCP:
-1. **Issue #62 & #74**: Items added to the MCP cart do not always reflect immediately in the native Zepto mobile application cart.
-2. **Issue #21**: Session/cart scoping differences between MCP API clients and consumer app authentication tokens.
+### C. Cart Synchronization & Caching
+Investigated GitHub issues on Zepto MCP (`#21`, `#62`, `#74`) showed session/cart scoping and sync delays between MCP clients and the consumer Zepto app.
+**Vaak Solution**:
+- **Demo Shop**: Uses an authoritative SQLite-backed cart per visitor (`visitors.sqlite3` via `sandbox_cart`).
+- **Live Zepto Shop**: Caches `view_cart` results for 60 seconds (`_CART_CACHE_TTL_SECONDS = 60.0`) to avoid rate-limiting upstream dark stores, invalidates on mutations (`update_cart`, `checkout`), and exposes explicit `refresh=true` reloads.
 
-**Vaak Architectural Solution**:
-- Vaak maintains its own authoritative **in-memory & PostgreSQL-backed shopping cart** (`Cart` & `CartItem` schemas).
-- The user reviews, modifies quantities, and visually confirms the Vaak cart.
-- When the order confirmation step occurs, Vaak executes the MCP order placement workflow with atomic confirmation.
-- We do not assume synchronous reflection in the consumer Zepto app's native UI until the order is officially confirmed by the Zepto backend.
+### D. Checkout & Opt-In Cash on Delivery
+- **Online Payment (Default)**: Uses `create_online_payment_order` and returns Zepto's HTTPS `payment_link` so the shopper completes payment via UPI or online methods, followed by `check_payment_status` polling.
+- **Opt-In Cash on Delivery (COD)**: Users in a connected live Zepto shop can toggle **Cash on Delivery** on in the bottom-right footer (`PUT /api/v1/shop/cash-on-delivery`). When enabled, confirmed checkouts call `create_order` with `payment_method="COD"`.
+- **Diagnostic Guardrail**: Raw/diagnostic MCP tool calls in Developer Mode keep `order_confirmation_guardrail_enabled = True`, preventing accidental live order placement from test runs.
 
 ---
 
-## 3. Database & Connectivity (Neon PostgreSQL + Hyperdrive)
+## 3. Persistence (SQLite Today, Neon PostgreSQL Planned)
 
-- **Database**: Neon Serverless PostgreSQL.
-- **Connection**: Cloudflare Hyperdrive connection pooling for edge Python Workers.
-- **Driver**: `asyncpg` with fallback to connection pooling.
-- **Security**: No payment card numbers, CVVs, or UPI PINs are ever stored.
+- **Current Implementation**: Python `sqlite3` (`services/backend/src/core/visitors.py`) storing `visitors`, `mock_voice_turns`, and `cash_on_delivery_preferences` in `VISITOR_DB_PATH` (`var/visitors.sqlite3` locally, `/app/var/visitors.sqlite3` in Docker Compose's `visitor-data` volume).
+- **Future Edge Deployment**: `DATABASE_URL` is reserved in `services/backend/src/core/config.py` for Neon Serverless PostgreSQL + Cloudflare Hyperdrive; `asyncpg` is not yet included in `services/backend/pyproject.toml`.
+- **Payment Data**: No payment card numbers, CVVs, or UPI PINs are ever stored by Vaak.

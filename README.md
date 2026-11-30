@@ -452,10 +452,10 @@ The backend inspects uploaded audio (`src/utils/audio_validator.py`) before call
 
 ## Documentation
 
-| Guide | What's Inside | Status vs. Current Code |
-| --- | --- | --- |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | High-level design, core tenets, credential isolation, directory layout | Needs refresh (lists old `apps/mobile/app/` paths & Neon/Postgres instead of `apps/mobile/src/app/` & SQLite) |
-| [docs/API.md](docs/API.md) | Endpoint contracts and sample payloads | Partially outdated (missing `/shop`, `/auth/zepto/*`, `/cart/checkout`, `/zepto/mcp/*`, `/voice/tts`, `/chat/history`) |
-| [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) | Sarvam AI models, Zepto MCP, database notes | Partially outdated (Zepto uses PKCE OAuth + SQLite today, not OTP/Postgres) |
-| [docs/SETUP.md](docs/SETUP.md) | Android Studio, Java/SDK paths, emulator & USB debugging setup | Up to date for Fedora Linux KDE + Android |
-| [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Cloudflare Python Workers, Wrangler secrets, Neon PostgreSQL + Hyperdrive | Future deployment spec (deferred; notes `ZEPTO_CLIENT_SECRET` though public PKCE client is used) |
+| Guide | What's Inside |
+| --- | --- |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | High-level design, core tenets, credential isolation, directory layout |
+| [docs/API.md](docs/API.md) | Endpoint contracts and sample payloads across voice, chat, shop, auth, cart, and MCP |
+| [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) | Sarvam AI models, Zepto PKCE OAuth, cart caching, opt-in COD, and SQLite persistence |
+| [docs/SETUP.md](docs/SETUP.md) | Android Studio, Java/SDK paths, emulator, and USB debugging setup |
+| [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Docker Compose deployment and deferred Cloudflare Python Workers + Neon/Hyperdrive guide |

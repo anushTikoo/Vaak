@@ -1,15 +1,22 @@
 # Vaak (वाक्) — API Interface Contracts
 
-All endpoints are hosted by the FastAPI backend on Cloudflare Python Workers.
+All endpoints are served by the FastAPI backend (`services/backend/src/main.py`).
 
-Base Local URL: `http://localhost:8000`
+- **Direct Local Backend**: `http://localhost:8000` (Swagger UI at `/docs`, ReDoc at `/redoc`)
+- **Docker Compose Proxy**: `http://localhost:3000` (Nginx proxies `/api/*` and `/health` to the backend container)
+
+### Visitor Session Context
+
+All `/api/v1/*` routes (except `/api/v1/health`) pass through the visitor middleware:
+- **Web clients**: receive an HttpOnly `vaak_visitor` cookie.
+- **Native clients**: send and read the `X-Vaak-Visitor` header.
 
 ---
 
 ## 1. Health & Status
 
 ### `GET /health`
-Returns root container / worker health.
+Returns root service health.
 - **Response `200 OK`**:
 ```json
 {
@@ -20,7 +27,7 @@ Returns root container / worker health.
 ```
 
 ### `GET /api/v1/health`
-Detailed subsystem health and integration status.
+Detailed subsystem health and integration configuration status.
 - **Response `200 OK`**:
 ```json
 {
@@ -33,13 +40,14 @@ Detailed subsystem health and integration status.
   }
 }
 ```
+*(When `SARVAM_API_KEY` is unset, `sarvam` reports `"development_mock"`.)*
 
 ---
 
 ## 2. User & Session
 
 ### `GET /api/v1/me`
-Retrieves current user identity and integration auth status.
+Retrieves the current user profile and Zepto authentication state.
 - **Response `200 OK`**:
 ```json
 {
@@ -52,16 +60,67 @@ Retrieves current user identity and integration auth status.
 
 ---
 
-## 3. Voice Infrastructure
+## 3. Shop Mode & Payment Preferences
 
-### `POST /api/v1/voice/session`
-Initiates a new voice session.
+### `GET /api/v1/shop`
+Returns current shop selection, Sarvam configuration status, Zepto connection state, opt-in Cash on Delivery status, and `next_demo_phrase` when running without a Sarvam key.
+- **Response `200 OK`**:
+```json
+{
+  "sarvam_configured": true,
+  "shop": "live",
+  "zepto_available": true,
+  "zepto_connected": true,
+  "cash_on_delivery_enabled": false
+}
+```
+
+### `POST /api/v1/shop`
+Switches between `"demo"` and `"live"` shops (`409 Conflict` if `SARVAM_API_KEY` is missing or Zepto is not yet connected for `"live"`).
 - **Request Body**:
 ```json
 {
-  "language_code": "auto"
+  "shop": "demo"
 }
 ```
+
+### `PUT /api/v1/shop/cash-on-delivery`
+Enables or disables opt-in Cash on Delivery for the authenticated live Zepto visitor (`409 Conflict` if not in connected live shop).
+- **Request Body**:
+```json
+{
+  "enabled": true
+}
+```
+
+---
+
+## 4. Zepto PKCE OAuth
+
+### `GET /api/v1/auth/zepto/login` & `POST /api/v1/auth/zepto/login`
+Generates a PKCE (`S256`) Zepto authorization URL (`https://auth.zepto.co.in/authorize`).
+- `GET` responds with a `307`/`302` redirect to Zepto login.
+- `POST` returns JSON: `{"url": "https://auth.zepto.co.in/authorize?..."}`.
+
+### `GET /api/v1/auth/zepto/callback`
+OAuth callback (`code` and `state` query parameters) that exchanges the authorization code at `https://auth.zepto.co.in/token`, persists tokens in SQLite, switches the visitor to `"live"` shop, and returns an HTML confirmation page.
+
+### `GET /api/v1/auth/zepto/status`
+Returns whether the active visitor is authenticated against Zepto MCP:
+```json
+{
+  "is_authenticated": false,
+  "endpoint": "https://mcp.zepto.co.in/mcp"
+}
+```
+
+---
+
+## 5. Voice Infrastructure
+
+### `POST /api/v1/voice/session`
+Initiates a new voice session.
+- **Request Body**: `{"language_code": "auto"}`
 - **Response `200 OK`**:
 ```json
 {
@@ -73,57 +132,84 @@ Initiates a new voice session.
 ```
 
 ### `POST /api/v1/voice/transcribe`
-Multipart file upload for discrete audio chunk transcription.
-- **Request**: `audio: UploadFile (wav/m4a/webm)`
+Multipart upload (`audio: UploadFile`, optional query params `session_id` and `language`, default `"auto"`). Pre-validates audio duration/format before calling Sarvam STT; in keyless demo mode, cycles through `DEMO_VOICE_PHRASES` and includes `next_demo_phrase`.
 - **Response `200 OK`**:
 ```json
 {
   "session_id": "c1f729f2-2ea9-42b4-82a1-fae792b0fa1a",
   "transcript": "I need two litres of milk and six eggs",
   "detected_language": "en-IN",
-  "confidence": 0.95
+  "confidence": 0.95,
+  "next_demo_phrase": "Yes, add them to my cart"
 }
 ```
 
+### `POST /api/v1/voice/simulate`
+Query param `query` (default `"Add 2 Nandini milk and bread to my cart"`). Simulates transcription and language detection for diagnostics.
+
+### `POST /api/v1/voice/tts`
+Synthesizes WAV speech (base64-encoded) via Sarvam `bulbul:v4-flash` or offline Piper / eSpeak NG in demo mode.
+- **Request Body**: `{"text": "Added to your cart.", "language": "en-IN"}`
+- **Response `200 OK`**: `{"audio_base64": "...", "format": "wav"}`
+
 ---
 
-## 4. Conversational Chat & Intent
+## 6. Conversational Chat & Intent
 
 ### `POST /api/v1/chat/message`
-Processes natural language text input, executes product matching through Zepto MCP, and returns suggested actions.
+Processes natural language input, executes up to 2 Zepto MCP / Demo Shop tool calls, optionally synthesizes spoken audio, and returns visual product cards and checkout state.
 - **Request Body**:
 ```json
 {
   "session_id": "c1f729f2-2ea9-42b4-82a1-fae792b0fa1a",
-  "message": "Add 2 packets of brown bread",
-  "language": "auto"
+  "message": "I need two litres of milk and six eggs",
+  "language": "auto",
+  "generate_audio": true,
+  "review_checkout": false
 }
 ```
 - **Response `200 OK`**:
 ```json
 {
   "session_id": "c1f729f2-2ea9-42b4-82a1-fae792b0fa1a",
-  "reply_text": "I found 2 matching items on Zepto for 'Add 2 packets of brown bread'. Would you like me to add them to your cart?",
+  "reply_text": "I found Amul Taaza Toned Fresh Milk and Eggoz White Eggs. Should I add them to your cart?",
+  "spoken_text": "I found Amul Taaza milk and Eggoz eggs. Should I add them to your cart?",
   "suggested_products": [
     {
-      "product_id": "z_bread_brown_400g",
-      "name": "The Health Factory Zero Maida Brown Bread",
-      "price": 55.0,
-      "pack_size": "400 g",
-      "image_url": "https://cdn.zeptonow.com/catalog/bread.jpg",
+      "product_id": "z_milk_toned_1l",
+      "name": "Amul Taaza Toned Fresh Milk",
+      "price": 54.0,
+      "pack_size": "1 L",
+      "image_url": "https://cdn.zeptonow.com/catalog/milk.jpg",
       "is_available": true
     }
   ],
-  "action_type": "clarification_needed"
+  "action_type": "clarification_needed",
+  "detected_language": "en-IN",
+  "audio_base64": null,
+  "order_guardrail_active": false,
+  "tools_invoked": ["search_multiple_products"],
+  "tool_logs": [],
+  "payment_link": null,
+  "order_id": null,
+  "reviewed_cart": null,
+  "demo_order": null
 }
 ```
+*(`action_type` values: `"none"`, `"cart_updated"`, `"clarification_needed"`, `"redirect_payment"`, `"order_placed"`.)*
+
+### `GET /api/v1/chat/history/{session_id}`
+Retrieves recent conversational turns stored in memory for a session.
+
+### `DELETE /api/v1/chat/history/{session_id}`
+Clears conversational memory for a session.
 
 ---
 
-## 5. Shopping Cart Management
+## 7. Shopping Cart & Checkout
 
 ### `GET /api/v1/cart`
-Returns the active shopping cart and calculated subtotal.
+Returns the active shopping cart and calculated INR subtotal (query param `refresh: bool = false` bypasses the 60-second TTL cache in live Zepto mode).
 - **Response `200 OK`**:
 ```json
 {
@@ -146,28 +232,39 @@ Returns the active shopping cart and calculated subtotal.
 ```
 
 ### `POST /api/v1/cart/items`
-Adds an item to the shopping cart.
-- **Request Body**:
-```json
-{
-  "product_id": "z_eggs_6pk",
-  "name": "Eggoz Farm Fresh White Eggs - Pack of 6",
-  "quantity": 1,
-  "unit_price": 58.0,
-  "pack_size": "6 pcs"
-}
-```
+Adds an item to the cart (`201 Created`).
 
 ### `PATCH /api/v1/cart/items/{item_id}`
-Updates the quantity of an item. Setting quantity to `0` removes it.
+Updates item quantity (`quantity: 0` removes the item).
 
 ### `DELETE /api/v1/cart/items/{item_id}`
 Removes an item from the cart.
 
+### `POST /api/v1/cart/checkout`
+Previews (`confirm_order: false`) or submits (`confirm_order: true`) a Demo Shop or live Zepto order (`payment_method`: `"UPI"` or `"COD"`, `rider_tip`: integer INR). Live `"COD"` confirmations require opt-in Cash on Delivery enabled via `PUT /api/v1/shop/cash-on-delivery`.
+
+### `GET /api/v1/cart/checkout/{order_id}/status`
+Checks payment status for a live Zepto order (`403` when not connected to Zepto).
+
 ---
 
-## 6. Orders
+## 8. Orders
 
 ### `GET /api/v1/orders`
-Retrieves past order records.
-- **Response `200 OK`**: `[]`
+Retrieves past order records (currently returns `[]`).
+
+---
+
+## 9. Zepto MCP Diagnostics (Developer Mode)
+
+### `GET /api/v1/zepto/mcp/tools`
+Lists all registered Zepto MCP tool definitions, schemas, and auth status.
+
+### `GET /api/v1/zepto/mcp/ping`
+Measures upstream reachability and latency to `https://mcp.zepto.co.in/mcp` (`403` if unauthenticated).
+
+### `POST /api/v1/zepto/mcp/call`
+Executes a single Zepto MCP tool call with JSON-RPC payload tracking (`tool_name`, `arguments`, `force_upstream`).
+
+### `POST /api/v1/zepto/mcp/run-all-tests`
+Runs non-destructive Zepto MCP tools (excluding order creation/confirmation tools) and returns an aggregate pass/fail timing report.
