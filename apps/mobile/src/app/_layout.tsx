@@ -13,7 +13,7 @@ import { DeveloperModeContext } from '@/components/developer-mode';
 import { DemoOrderContext, ShopContext, type OrderConfirmationKind } from '@/components/shop-context';
 import { ShopPicker } from '@/components/shop-picker';
 import { OrderSuccess, shopperColors, shopperFont } from '@/components/shopper-voice';
-import { API_BASE_URL, CheckoutResponse, ShopStatus, VaakApi } from '@/services/api';
+import { CheckoutResponse, ShopStatus, VaakApi } from '@/services/api';
 
 SplashScreen.preventAutoHideAsync();
 
@@ -45,7 +45,10 @@ export default function TabLayout() {
   const [choosing, setChoosing] = useState<boolean | null>(null);
   const [working, setWorking] = useState(false);
   const [connecting, setConnecting] = useState(false);
+  const [connectionWarning, setConnectionWarning] = useState('');
+  const [preparedLogin, setPreparedLogin] = useState<{ url: string; expiresAt: number }>();
   const [error, setError] = useState('');
+  const loginCheck = useRef<AbortController | null>(null);
   const activeLogin = useRef<ReturnType<typeof setInterval> | undefined>(undefined);
   const loginPopup = useRef<Window | null>(null);
   const showShopPicker = choosing ?? Boolean(status && !status.shop);
@@ -75,6 +78,8 @@ export default function TabLayout() {
   }, [hovered, reducedMotion, togglePressed, toggleScale]);
 
   function stopLoginCheck() {
+    loginCheck.current?.abort();
+    loginCheck.current = null;
     clearInterval(activeLogin.current);
     activeLogin.current = undefined;
     loginPopup.current?.close();
@@ -96,6 +101,8 @@ export default function TabLayout() {
 
   async function openShop(shop: 'demo' | 'live') {
     stopLoginCheck();
+    setPreparedLogin(undefined);
+    setConnectionWarning('');
     setConnecting(false);
     setWorking(true);
     setError('');
@@ -116,14 +123,27 @@ export default function TabLayout() {
     }
     stopLoginCheck();
     setConnecting(true);
+    setConnectionWarning('');
     setError('');
-    const deadline = Date.now() + 10 * 60 * 1000;
+    const controller = new AbortController();
+    loginCheck.current = controller;
+    const prepared = preparedLogin && preparedLogin.expiresAt > Date.now() ? preparedLogin : undefined;
+    setPreparedLogin(undefined);
+    const deadline = prepared?.expiresAt ?? Date.now() + 10 * 60 * 1000;
     let checking = false;
 
     try {
+      const url = prepared?.url ?? await VaakApi.zeptoLoginUrl(controller.signal);
+      if (controller.signal.aborted) return;
+
       if (Platform.OS === 'web') {
-        loginPopup.current = window.open(`${API_BASE_URL}/api/v1/auth/zepto/login`, 'vaak-zepto-sign-in');
+        loginPopup.current = window.open(url, 'vaak-zepto-sign-in');
         if (!loginPopup.current) {
+          if (!prepared) {
+            setPreparedLogin({ url, expiresAt: deadline });
+            setConnecting(false);
+            return;
+          }
           throw new Error('Allow pop-ups to connect Zepto, or continue with the demo shop.');
         }
       }
@@ -156,12 +176,13 @@ export default function TabLayout() {
       activeLogin.current = timer;
 
       if (Platform.OS !== 'web') {
-        await WebBrowser.openBrowserAsync(await VaakApi.zeptoLoginUrl());
+        await WebBrowser.openBrowserAsync(url);
       }
     } catch (cause) {
+      if (controller.signal.aborted) return;
       stopLoginCheck();
       setConnecting(false);
-      setError((cause as Error).message);
+      setConnectionWarning((cause as Error).message);
     }
   }
 
@@ -227,6 +248,7 @@ export default function TabLayout() {
             <ScrollView contentContainerStyle={styles.page} style={styles.setup}>
               {status ? (
                 <ShopPicker status={status} compact={compact} working={working} connecting={connecting}
+                  connectionWarning={connectionWarning} readyToConnect={Boolean(preparedLogin)}
                   onConnect={connect} onDemo={() => openShop('demo')} />
               ) : (
                 <SafeAreaView edges={['bottom']} style={styles.loading}>

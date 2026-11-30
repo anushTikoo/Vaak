@@ -16,18 +16,27 @@ interface ShopPickerProps {
   compact: boolean;
   working: boolean;
   connecting: boolean;
+  connectionWarning: string;
+  readyToConnect: boolean;
   onConnect: () => void;
   onDemo: () => void;
 }
 
-export function ShopPicker({ status, compact, working, connecting, onConnect, onDemo }: ShopPickerProps) {
+export function ShopPicker({
+  status, compact, working, connecting, connectionWarning, readyToConnect, onConnect, onDemo,
+}: ShopPickerProps) {
   const reducedMotion = useReducedMotion();
   const [entered] = useState(() => new Animated.Value(0));
   const [showWarning, setShowWarning] = useState(false);
   const unavailable = !status.zepto_available;
-  const warning = status.sarvam_configured
+  const setupWarning = status.sarvam_configured
     ? 'Zepto unavailable. The Zepto connection hasn’t been set up.'
     : 'Zepto unavailable. The Sarvam API key is missing. Voice shopping on Zepto needs Sarvam AI.';
+  const warning = showWarning && unavailable ? setupWarning : connectionWarning;
+  let zeptoLabel = 'Connect to Zepto';
+  if (connecting) zeptoLabel = 'Connecting to Zepto…';
+  else if (status.zepto_connected && !unavailable) zeptoLabel = 'Shop on Zepto';
+  else if (readyToConnect) zeptoLabel = 'Continue to Zepto';
 
   useEffect(() => {
     if (reducedMotion) return;
@@ -47,7 +56,7 @@ export function ShopPicker({ status, compact, working, connecting, onConnect, on
         <Text accessibilityRole="header" style={[styles.title, compact && styles.compactTitle]}>Choose your shop</Text>
         <View style={styles.option}>
           <ShopButton
-            label={connecting ? 'Connecting to Zepto…' : status.zepto_connected && !unavailable ? 'Shop on Zepto' : 'Connect to Zepto'}
+            label={zeptoLabel}
             icon={zeptoIcon}
             unavailable={unavailable}
             disabled={working || connecting}
@@ -57,7 +66,7 @@ export function ShopPicker({ status, compact, working, connecting, onConnect, on
               else onConnect();
             }}
           />
-          {showWarning && unavailable && (
+          {warning !== '' && (
             <Text accessibilityRole="alert" style={[styles.description, styles.warning]}>{warning}</Text>
           )}
         </View>

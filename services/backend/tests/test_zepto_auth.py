@@ -38,6 +38,40 @@ async def test_zepto_login_redirects_to_authorize_with_pkce(client):
     assert state in auth_routes._ACTIVE_PKCE_SESSIONS
 
 
+@pytest.mark.parametrize(("upstream_status", "location", "expected_status"), [
+    (200, None, 200),
+    (307, "/login", 200),
+    (307, "/error?message=domain_not_whitelisted", 403),
+    (307, "/error?message=invalid_client", 502),
+    (503, None, 502),
+])
+async def test_zepto_login_preflight(client, monkeypatch, upstream_status, location, expected_status):
+    probed_urls = []
+    original_get = httpx.AsyncClient.get
+
+    async def provider_get(self, url, **kwargs):
+        if not str(url).startswith("https://auth.zepto.co.in/"):
+            return await original_get(self, url, **kwargs)
+        probed_urls.append(url)
+        assert not self.follow_redirects
+        return httpx.Response(upstream_status, headers={"Location": location} if location else {})
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", provider_get)
+    response = await client.post("/api/v1/auth/zepto/login")
+
+    assert response.status_code == expected_status
+    assert len(probed_urls) == 1
+    if expected_status == 200:
+        assert response.json()["url"] == probed_urls[0]
+        state = parse_qs(urlparse(probed_urls[0]).query)["state"][0]
+        assert state in auth_routes._ACTIVE_PKCE_SESSIONS
+    else:
+        assert not auth_routes._ACTIVE_PKCE_SESSIONS
+        assert "url" not in response.json()
+        if expected_status == 403:
+            assert "Zepto hasn’t approved this website yet." in response.json()["detail"]
+
+
 @pytest.mark.asyncio
 async def test_zepto_callback_rejects_missing_or_invalid_state(client):
     response = await client.get("/api/v1/auth/zepto/callback?code=mock_code&state=nonexistent_state")

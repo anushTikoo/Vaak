@@ -268,8 +268,8 @@ export class VaakApi {
     return response.json();
   }
 
-  static async zeptoLoginUrl(): Promise<string> {
-    const response = await backendFetch(`${API_BASE_URL}/api/v1/auth/zepto/login`, { method: 'POST' });
+  static async zeptoLoginUrl(signal: AbortSignal): Promise<string> {
+    const response = await backendFetch(`${API_BASE_URL}/api/v1/auth/zepto/login`, { method: 'POST', signal });
     if (!response.ok) throw await responseError(response, 'Zepto sign-in is unavailable.');
     return (await response.json()).url;
   }
