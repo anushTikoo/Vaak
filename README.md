@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="apps/mobile/assets/images/favicon.jpeg" alt="Vaak Logo" width="88" height="88" />
+<img src="apps/mobile/assets/images/favicon.png" alt="Vaak Logo" width="88" height="88" />
 
 # Vaak (वाक्)
 
