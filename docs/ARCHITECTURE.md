@@ -54,7 +54,7 @@
 vaak/
 ├── apps/
 │   └── mobile/                      # React Native 0.88 + Expo SDK 58 (Expo Router, TypeScript)
-│       ├── assets/                  # App icons (favicon.jpeg), fonts (AtkinsonHyperlegibleNext.ttf)
+│       ├── assets/                  # App icons (favicon.png), fonts (AtkinsonHyperlegibleNext.ttf)
 │       ├── src/
 │       │   ├── app/
 │       │   │   ├── _layout.tsx      # Root layout, ShopPicker gate, COD switch, Developer Mode switch
